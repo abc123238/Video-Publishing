@@ -19,7 +19,7 @@ RUN sed -i 's#localhost:5409##g' /app/.env.production
 RUN npm run build
 
 
-FROM python:3.10.19
+FROM python:3.12
 
 WORKDIR /app
 

@@ -29,6 +29,17 @@ XHS_LOGIN_SWITCH_SELECTOR = "img.css-wemwzq"
 XIAOHONGSHU_PUBLISH_STRATEGY_IMMEDIATE = "immediate"
 XIAOHONGSHU_PUBLISH_STRATEGY_SCHEDULED = "scheduled"
 
+# 有头浏览器窗口被遮挡/最小化/桌面会话不活跃时，Chromium 会节流后台标签，导致发布页
+# 加载缓慢或卡住。显式关掉后台节流，保证有头发布稳定。
+_THROTTLE_ARGS = [
+    "--disable-background-timer-throttling",
+    "--disable-backgrounding-occluded-windows",
+    "--disable-renderer-backgrounding",
+    "--disable-features=CalculateNativeWinOcclusion",
+    # 绕过系统代理直连（系统代理被本机代理软件改写时，上传/登录会卡在网页端）。
+    "--no-proxy-server",
+]
+
 
 def _build_xhs_creator_url(path: str) -> str:
     base_url = os.getenv(
@@ -177,12 +188,15 @@ async def _is_xhs_login_completed(page: Page) -> bool:
 async def cookie_auth(account_file):
     if not os.path.exists(account_file):
         return False
+    # 工作台发布时已校验过登录态，置 SAU_SKIP_COOKIE_CHECK=1 可跳过这次额外的浏览器校验
+    if os.environ.get("SAU_SKIP_COOKIE_CHECK") == "1":
+        return True
 
     async with async_playwright() as playwright:
         if LOCAL_CHROME_PATH:
-            browser = await playwright.chromium.launch(headless=True, executable_path=LOCAL_CHROME_PATH)
+            browser = await playwright.chromium.launch(headless=True, executable_path=LOCAL_CHROME_PATH, args=["--no-proxy-server"])
         else:
-            browser = await playwright.chromium.launch(headless=True, channel="chromium")
+            browser = await playwright.chromium.launch(headless=True, channel="chromium", args=["--no-proxy-server"])
         try:
             context = await browser.new_context(storage_state=account_file)
             context = await set_init_script(context)
@@ -253,7 +267,7 @@ async def xiaohongshu_cookie_gen(
     account_path.parent.mkdir(parents=True, exist_ok=True)
 
     async with async_playwright() as playwright:
-        browser = await playwright.chromium.launch(headless=headless, channel="chromium")
+        browser = await playwright.chromium.launch(headless=headless, channel="chromium", args=_THROTTLE_ARGS)
         context = await browser.new_context()
         context = await set_init_script(context)
         qrcode_path = None
@@ -581,7 +595,8 @@ class XiaoHongShuVideo(XiaoHongShuBaseUploader):
             upload_cover = page.locator("div.upload-cover").first
             if not await upload_cover.count():
                 upload_cover = page.locator("div.cover-plugin-preview div.default.pointer").first
-            await upload_cover.click(force=True)
+            # 这是可选的增强步骤，找不到封面元素时不要按默认 30 秒干等，5 秒失败即跳过（下面有首帧兜底）
+            await upload_cover.click(force=True, timeout=5000)
             await page.wait_for_timeout(3000)
 
             # 2. 切换到「上传封面」tab（默认在「截取封面」）
@@ -702,7 +717,7 @@ class XiaoHongShuVideo(XiaoHongShuBaseUploader):
         xiaohongshu_logger.info(_msg("🧍", "小人先检查 cookie、视频文件、封面和发布时间"))
         await self.validate_upload_args()
         xiaohongshu_logger.info(_msg("🥳", "上传前检查通过"))
-        browser = await playwright.chromium.launch(headless=self.headless, channel="chromium")
+        browser = await playwright.chromium.launch(headless=self.headless, channel="chromium", args=_THROTTLE_ARGS)
         context = await browser.new_context(
             permissions=["geolocation"],
             storage_state=self.account_file,
@@ -825,7 +840,7 @@ class XiaoHongShuNote(XiaoHongShuBaseUploader):
         xiaohongshu_logger.info(_msg("🧍", "小人先检查 cookie、图片和发布时间"))
         await self.validate_upload_args()
         xiaohongshu_logger.info(_msg("🥳", "图文上传前检查通过"))
-        browser = await playwright.chromium.launch(headless=self.headless, channel="chromium")
+        browser = await playwright.chromium.launch(headless=self.headless, channel="chromium", args=_THROTTLE_ARGS)
         context = await browser.new_context(
             permissions=["geolocation"],
             storage_state=self.account_file,

@@ -70,7 +70,20 @@ def _build_login_result(
 
 
 def _build_launch_kwargs(headless: bool) -> dict:
-    launch_kwargs = {"headless": headless}
+    # 有头模式下，浏览器窗口一旦被遮挡/最小化/桌面会话不活跃，Chromium 会对后台标签
+    # 做定时器与渲染节流，导致视频号发布表单 iframe 的 Vue 迟迟不挂载——页面一直转圈，
+    # 最终报「未找到视频号文件上传框」。这里显式关掉各种后台节流，保证表单能正常加载。
+    launch_kwargs = {
+        "headless": headless,
+        "args": [
+            "--disable-background-timer-throttling",
+            "--disable-backgrounding-occluded-windows",
+            "--disable-renderer-backgrounding",
+            "--disable-features=CalculateNativeWinOcclusion",
+            # 绕过系统代理直连（系统代理被本机代理软件改写时，上传/登录会卡在网页端）。
+            "--no-proxy-server",
+        ],
+    }
     if LOCAL_CHROME_PATH:
         launch_kwargs["executable_path"] = LOCAL_CHROME_PATH
     else:
@@ -95,24 +108,43 @@ def _get_qrcode_utils():
 
 
 def format_str_for_short_title(origin_title: str) -> str:
+    """把任意标题收敛成视频号「短标题」的合法值（7~15 字）。
+
+    平台只接受字母数字、汉字和 《》“”:+?%° 这几个符号，逗号要用空格代替。
+    早期版本补足长度时用的是「，精彩内容分享」，这个全角逗号会被平台判为
+    「标题包含特殊字符」，于是「发表」按钮一直置灰、点了也没反应，
+    表现就是发布流程干等 5 分钟不动。
+    """
     allowed_special_chars = "《》“”:+?%°"
-    filtered_chars = [char if char.isalnum() or char in allowed_special_chars else " " if char == "," else "" for char in origin_title]
-    formatted_string = "".join(filtered_chars)
+    # 中英文逗号、顿号、句号等统一换成空格（平台允许用空格代替逗号）
+    space_chars = ",，、;；。.！!~～|/\\"
+    chars = []
+    for char in origin_title:
+        if char.isalnum() or char in allowed_special_chars:
+            chars.append(char)
+        elif char in space_chars:
+            chars.append(" ")
+    # 折叠连续空格，避免留下 "test  精彩" 这种
+    formatted_string = " ".join("".join(chars).split())
 
     # 视频号「短标题」要求 6~16 个字符/汉字；本项目按 >6 且 <16 从严控制在 7~15。
-    formatted_string = formatted_string.strip()
     if len(formatted_string) > 15:
-        formatted_string = formatted_string[:15]
+        formatted_string = formatted_string[:15].strip()
     if len(formatted_string) < 7:
-        # 不足下限时补足到 7；不能用尾部空格（会被平台 trim 掉导致仍不达标）
-        filler = "，精彩内容分享"
-        formatted_string = (formatted_string + filler)[:7] if formatted_string else "精彩视频内容分享"
-
+        # 补足到 7 以上，填充词必须全部是合法字符（不能用逗号等标点）
+        filler = "精彩内容分享"
+        if not formatted_string:
+            formatted_string = "精彩视频内容分享"
+        else:
+            formatted_string = (formatted_string + " " + filler)[:15].strip()
     return formatted_string
 
 
 async def cookie_auth(account_file):
     account_file = _resolve_account_file(account_file)
+    # 工作台发布时已校验过登录态，置 SAU_SKIP_COOKIE_CHECK=1 可跳过这次额外的浏览器校验
+    if os.environ.get("SAU_SKIP_COOKIE_CHECK") == "1":
+        return True
     async with async_playwright() as playwright:
         browser = await playwright.chromium.launch(**_build_launch_kwargs(headless=True))
         try:
@@ -879,6 +911,55 @@ class TencentBaseUploader(BaseVideoUploader):
             except Exception:
                 await asyncio.sleep(2)
 
+    async def _read_form_error(self, page: Page) -> str:
+        """读取发布表单上的红色校验提示（例如「标题包含特殊字符」）。"""
+        try:
+            return await page.evaluate("""() => {
+                const vis = el => el && el.offsetParent !== null;
+                const out = [];
+                for (const el of document.querySelectorAll(
+                        '.weui-desktop-form__control-group__error, [class*="error-tip"], [class*="errorTip"], [class*="form-item__error"]')) {
+                    if (!vis(el)) continue;
+                    const t = (el.innerText || '').replace(/\\s+/g, ' ').trim();
+                    if (t && t.length <= 120) out.push(t);
+                }
+                return [...new Set(out)].slice(0, 3).join('；');
+            }""")
+        except Exception:
+            return ""
+
+    async def _ensure_publish_enabled(self, page: Page, publish_btn, is_draft: bool) -> None:
+        """发表按钮被置灰时立刻给出可读原因，而不是白等 5 分钟。
+
+        视频号的表单校验（标题含非法字符、短标题字数不达标等）只把「发表」置灰，
+        不弹窗也不报错，之前的表现就是「一直在发布中」直到超时。
+        """
+        if is_draft:
+            return
+        for _ in range(3):
+            try:
+                if await publish_btn.count() and await publish_btn.is_enabled():
+                    return
+            except Exception:
+                return
+            await asyncio.sleep(1.5)
+        reason = await self._read_form_error(page)
+        if reason:
+            raise RuntimeError(f"视频号拒绝提交，表单校验未通过：{reason}")
+        # 没有可见提示时，兜底读一下短标题的实际值，方便定位
+        short_title = ""
+        try:
+            short_title = await page.locator(
+                'input[placeholder="填写短标题有机会获得更多流量"]'
+            ).first.input_value()
+        except Exception:
+            pass
+        raise RuntimeError(
+            "视频号「发表」按钮一直不可用（表单校验未通过）。"
+            + (f"当前短标题：「{short_title}」。" if short_title else "")
+            + "常见原因是标题含平台不支持的符号，或视频仍在处理中。"
+        )
+
     async def submit_publish(self, page: Page) -> None:
         is_draft = getattr(self, "is_draft", False)
         # 先等待并清理遮罩/弹窗,再等发表按钮出现
@@ -897,6 +978,9 @@ class TencentBaseUploader(BaseVideoUploader):
             await asyncio.sleep(1)
         else:
             tencent_logger.warning(_msg("😵", "60s 内未找到可见的发表/草稿按钮，尝试强制继续"))
+
+        # 先确认按钮可点：置灰说明表单没通过校验，继续点只会空转到超时
+        await self._ensure_publish_enabled(page, publish_btn, is_draft)
         # 点发表/草稿
         for attempt in range(20):
             try:
@@ -1056,6 +1140,19 @@ class TencentVideo(TencentBaseUploader):
 
         try:
             await self.upload_thumbnail_in_dialog(page, cover_dialog, thumbnail_path)
+            # 点「确认」后弹窗不会立刻消失（还要上传/裁剪几秒），此时它的遮罩会吃掉
+            # 后面「发表」的点击，表现成"点了没反应"。这里等它真正关掉再往下走。
+            try:
+                await cover_dialog.wait_for(state="hidden", timeout=15000)
+            except Exception:
+                tencent_logger.warning(_msg("😵", f"{label}封面弹窗 15 秒未关闭，尝试关闭后继续"))
+                try:
+                    await cover_dialog.locator(
+                        '.weui-desktop-dialog__close-btn, button:has-text("取消")'
+                    ).first.click(timeout=3000)
+                    await cover_dialog.wait_for(state="hidden", timeout=5000)
+                except Exception:
+                    pass
             tencent_logger.success(_msg("🥳", f"{label}封面已经设置完成"))
         except Exception as exc:
             tencent_logger.warning(_msg("😵", f"{label}封面设置失败，这次先跳过: {exc}"))
@@ -1113,6 +1210,10 @@ class TencentVideo(TencentBaseUploader):
 
         try:
             page = await context.new_page()
+            try:
+                await page.bring_to_front()  # 置前，避免有头标签被判定为后台而节流
+            except Exception:
+                pass
             await self.open_upload_page(page)
             tencent_logger.info(_msg("🏃", f"小人开始搬运视频: {self.title}"))
 

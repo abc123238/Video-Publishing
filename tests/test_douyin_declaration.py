@@ -23,7 +23,7 @@ class DouyinDeclarationTests(unittest.TestCase):
         video = DouYinVideo(
             "标题", "/tmp/demo.mp4", [], 0, "/tmp/cookie.json",
             None, "", "", None, "",
-            "scheduled", False, False,
+            None, "scheduled", False, False,
         )
         self.assertEqual(video.publish_strategy, "scheduled")
         self.assertFalse(video.debug)
@@ -68,10 +68,15 @@ class DouyinDeclarationTests(unittest.TestCase):
         locator = MagicMock()
         locator.set_input_files = AsyncMock()
         locator.count = AsyncMock(return_value=1)
+        # upload() 里取的是 page.locator(...).first，需同样具备可 await 的 count/wait_for/set_input_files
+        locator.first.count = AsyncMock(return_value=1)
+        locator.first.wait_for = AsyncMock()
+        locator.first.set_input_files = AsyncMock()
         page = MagicMock()
         page.goto = AsyncMock()
         page.wait_for_url = AsyncMock()
         page.wait_for_selector = AsyncMock()
+        page.wait_for_timeout = AsyncMock()
         page.locator.return_value = locator
 
         context = MagicMock()

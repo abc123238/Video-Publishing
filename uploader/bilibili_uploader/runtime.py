@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import os
 import platform
 import shutil
 import stat
 import subprocess
 import tarfile
 import tempfile
+import time
 import zipfile
 from pathlib import Path
 
@@ -13,6 +15,38 @@ import requests
 
 
 GITHUB_RELEASE_API = "https://api.github.com/repos/biliup/biliup/releases/latest"
+
+# 国内网络访问 api.github.com / release 下载经常握手中断，按顺序回退。
+# SAU_BILIUP_MIRROR 可指定自有加速前缀，例如 https://gh-proxy.com
+MIRROR_ENV = "SAU_BILIUP_MIRROR"
+DEFAULT_MIRRORS = ("https://gh-proxy.com", "https://ghfast.top", "https://ghproxy.net")
+
+# 离线机器可直接指向一个已存在的 biliup 可执行文件，跳过所有下载逻辑。
+BINARY_ENV = "SAU_BILIUP_BINARY"
+
+
+def _mirror_prefixes() -> list[str]:
+    """直连优先，其次环境变量指定的镜像，最后是内置候选。空串代表直连。"""
+    prefixes = [""]
+    custom = (os.environ.get(MIRROR_ENV) or "").strip().rstrip("/")
+    if custom:
+        prefixes.append(custom)
+    for item in DEFAULT_MIRRORS:
+        if item not in prefixes:
+            prefixes.append(item)
+    return prefixes
+
+
+def _with_mirror(prefix: str, url: str) -> str:
+    return f"{prefix}/{url}" if prefix else url
+
+
+def _env_binary() -> Path | None:
+    raw = (os.environ.get(BINARY_ENV) or "").strip()
+    if not raw:
+        return None
+    path = Path(raw).expanduser()
+    return path if path.exists() else None
 
 
 def get_biliup_runtime_root() -> Path:
@@ -75,22 +109,33 @@ def _select_release_asset(assets: list[dict]) -> dict:
 
 
 def fetch_latest_release() -> dict:
-    response = requests.get(
-        GITHUB_RELEASE_API,
-        headers={
-            "Accept": "application/vnd.github+json",
-            "User-Agent": "social-auto-upload",
-        },
-        timeout=30,
-    )
-    response.raise_for_status()
-    payload = response.json()
-    selected_asset = _select_release_asset(payload.get("assets", []))
-    return {
-        "tag_name": payload.get("tag_name", ""),
-        "asset_name": selected_asset["asset_name"],
-        "asset_url": selected_asset["asset_url"],
-    }
+    last_error: Exception | None = None
+    for prefix in _mirror_prefixes():
+        url = _with_mirror(prefix, GITHUB_RELEASE_API)
+        for attempt in range(2):
+            try:
+                response = requests.get(
+                    url,
+                    headers={
+                        "Accept": "application/vnd.github+json",
+                        "User-Agent": "social-auto-upload",
+                    },
+                    timeout=30,
+                )
+                response.raise_for_status()
+                payload = response.json()
+                selected_asset = _select_release_asset(payload.get("assets", []))
+                return {
+                    "tag_name": payload.get("tag_name", ""),
+                    "asset_name": selected_asset["asset_name"],
+                    "asset_url": selected_asset["asset_url"],
+                }
+            except Exception as exc:  # 网络/解析失败都换下一个来源
+                last_error = exc
+                time.sleep(1)
+    raise RuntimeError(
+        f"无法获取 biliup 最新版本（已尝试直连与镜像）：{type(last_error).__name__}: {last_error}"
+    ) from last_error
 
 
 def read_local_biliup_version() -> str | None:
@@ -120,17 +165,40 @@ def _pick_executable(extract_root: Path) -> Path:
     return candidates[0]
 
 
+def _download_archive(asset_url: str, archive_path: Path, asset_name: str) -> None:
+    """带镜像回退的流式下载，失败会换下一个来源重试。"""
+    last_error: Exception | None = None
+    for prefix in _mirror_prefixes():
+        url = _with_mirror(prefix, asset_url)
+        for attempt in range(2):
+            try:
+                with requests.get(url, stream=True, timeout=(20, 120)) as response:
+                    response.raise_for_status()
+                    written = 0
+                    with archive_path.open("wb") as file_obj:
+                        for chunk in response.iter_content(chunk_size=1024 * 512):
+                            if chunk:
+                                file_obj.write(chunk)
+                                written += len(chunk)
+                # 防止被镜像的错误页/截断文件蒙混过关
+                if written < 1024 * 1024:
+                    raise RuntimeError(f"下载内容过小（{written} 字节），可能被拦截或截断")
+                return
+            except Exception as exc:
+                last_error = exc
+                archive_path.unlink(missing_ok=True)
+                time.sleep(1)
+    raise RuntimeError(
+        f"下载 {asset_name} 失败（已尝试直连与镜像）：{type(last_error).__name__}: {last_error}"
+    ) from last_error
+
+
 def download_biliup_asset(release: dict, destination: Path) -> Path:
     destination.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="biliup-download-") as temp_dir:
         temp_root = Path(temp_dir)
         archive_path = temp_root / release["asset_name"]
-        with requests.get(release["asset_url"], stream=True, timeout=120) as response:
-            response.raise_for_status()
-            with archive_path.open("wb") as file_obj:
-                for chunk in response.iter_content(chunk_size=1024 * 1024):
-                    if chunk:
-                        file_obj.write(chunk)
+        _download_archive(release["asset_url"], archive_path, release["asset_name"])
 
         extract_root = temp_root / "extract"
         extract_root.mkdir(parents=True, exist_ok=True)
@@ -151,6 +219,10 @@ def download_biliup_asset(release: dict, destination: Path) -> Path:
 
 
 def ensure_biliup_binary(force_check: bool = True) -> Path:
+    custom = _env_binary()
+    if custom is not None:
+        return custom
+
     binary_path = build_biliup_runtime_path()
     local_version = read_local_biliup_version()
 

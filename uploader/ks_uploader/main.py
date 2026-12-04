@@ -11,7 +11,7 @@ from patchright.async_api import Page
 from patchright.async_api import Playwright
 from patchright.async_api import async_playwright
 
-from conf import DEBUG_MODE, LOCAL_CHROME_HEADLESS, LOCAL_CHROME_PATH
+from conf import BASE_DIR, DEBUG_MODE, LOCAL_CHROME_HEADLESS, LOCAL_CHROME_PATH
 from uploader.base_video import BaseVideoUploader
 from utils.base_social_media import set_init_script
 from utils.files_times import get_absolute_path
@@ -33,6 +33,108 @@ KUAISHOU_PUBLISH_STRATEGY_SCHEDULED = "scheduled"
 KUAISHOU_UPLOAD_TIMEOUT_SECONDS = 480
 KUAISHOU_PUBLISH_ATTEMPTS = 3
 
+# 有头浏览器窗口被遮挡/最小化/桌面会话不活跃时，Chromium 会节流后台标签，导致发布页卡在
+# 加载动画、上传控件迟迟不出现。显式关掉后台节流，保证有头发布稳定。
+_THROTTLE_ARGS = [
+    "--disable-background-timer-throttling",
+    "--disable-backgrounding-occluded-windows",
+    "--disable-renderer-backgrounding",
+    "--disable-features=CalculateNativeWinOcclusion",
+    # 绕过系统代理直连（系统代理被本机代理软件改写时，上传/登录会卡在网页端）。
+    "--no-proxy-server",
+]
+
+
+KUAISHOU_UPLOAD_BTN_SELECTOR = "button[class^='_upload-btn']"
+# 上传页是单页应用：首次进入偶发卡在加载动画（静态资源在 CDN 上偶发被重置），
+# 上传按钮永远不出现。实测 reload 一次即可正常挂载，所以这里给足等待 + 自动刷新。
+KUAISHOU_PAGE_READY_TIMEOUT = 20000
+KUAISHOU_PAGE_RELOAD_ATTEMPTS = 2
+# 快手对部分账号会弹「手机号码验证」拦截上传，需要人工输入短信验证码。
+# 工作台把用户在网页上填的验证码写到仓库根的 verify_code.txt，这里轮询读取。
+VERIFY_CODE_FILE = os.environ.get("SAU_VERIFY_CODE_FILE") or os.path.join(str(BASE_DIR), "verify_code.txt")
+SMS_WAIT_SECONDS = int(os.environ.get("SAU_SMS_WAIT_SECONDS") or 240)
+
+
+async def _read_verify_code(code_file: str) -> str:
+    if os.path.exists(code_file):
+        try:
+            with open(code_file, encoding="utf-8") as file_obj:
+                return file_obj.read().strip()
+        except OSError:
+            return ""
+    return ""
+
+
+async def _submit_sms_verify_code(page, sms_input, code: str, code_file: str) -> bool:
+    kuaishou_logger.info(_msg("✍️", f"已获取验证码，准备填入: {code}"))
+    await sms_input.click()
+    await sms_input.fill(code)
+    await page.wait_for_timeout(300)
+
+    confirm = page.locator(
+        'button:has-text("确定"), div[role="button"]:has-text("确定"), button:has-text("确认")'
+    ).first
+    if await confirm.count() and await confirm.is_visible():
+        await confirm.click()
+        kuaishou_logger.success(_msg("✅", "已点击「确定」"))
+    else:
+        await page.keyboard.press("Enter")
+        kuaishou_logger.info(_msg("✅", "已按回车提交验证码"))
+
+    if os.path.exists(code_file):
+        try:
+            os.remove(code_file)
+        except OSError:
+            pass
+        kuaishou_logger.info(_msg("🧹", "验证码文件已清理"))
+    await page.wait_for_timeout(2000)
+    return True
+
+
+async def _handle_sms_dialog(page) -> bool:
+    """处理快手的「手机号码验证」弹窗，返回本轮是否遇到弹窗。
+
+    工作台靠日志里的「等待验证码输入」判断需要人工输入，所以这句必须原样打出来。
+    """
+    sms_input = page.locator('input[placeholder*="验证码"]').first
+    try:
+        if not (await sms_input.count() and await sms_input.is_visible()):
+            return False
+    except Exception:
+        return False
+
+    kuaishou_logger.warning(_msg("📱", "检测到手机号码验证弹窗，快手要求短信验证"))
+
+    # 只在第一次点「获取验证码」，重复点会触发平台限流
+    get_code = page.get_by_text("获取验证码").first
+    try:
+        if await get_code.count() and await get_code.is_visible():
+            await get_code.click()
+            kuaishou_logger.info(_msg("📤", "已点击「获取验证码」，请查看手机短信"))
+            await page.wait_for_timeout(800)
+    except Exception:
+        pass
+
+    deadline = asyncio.get_running_loop().time() + SMS_WAIT_SECONDS
+    logged = False
+    while asyncio.get_running_loop().time() < deadline:
+        code = await _read_verify_code(VERIFY_CODE_FILE)
+        if code:
+            await _submit_sms_verify_code(page, sms_input, code, VERIFY_CODE_FILE)
+            return True
+        if not logged:
+            kuaishou_logger.warning(_msg(
+                "⏳", f"等待验证码输入；请在发布详情页填入短信验证码（也可写入文件: {VERIFY_CODE_FILE}）"
+            ))
+            logged = True
+        await asyncio.sleep(2)
+
+    raise RuntimeError(
+        f"快手要求手机号短信验证，{SMS_WAIT_SECONDS} 秒内没有收到验证码，本轮已中断。"
+        "请在发布详情页重新填一次验证码后重试。"
+    )
+
 
 def _msg(emoji: str, text: str) -> str:
     return f"{emoji} {text}"
@@ -53,6 +155,42 @@ async def _dump_page_debug(page, tag: str) -> str:
     except Exception:
         pass
     return str(base.resolve())
+
+
+async def _wait_for_upload_button(page, tag: str = "upload"):
+    """等快手上传页挂载完成并返回上传按钮。
+
+    快手发布页是 SPA，首次进入时常卡在加载动画上（页面只剩一个转圈），
+    静态资源偶发被 CDN 重置时尤其明显；此时上传按钮永远不会出现。
+    实测刷新一次即可正常渲染，因此这里按「等待 → 刷新 → 再等」重试，
+    全部失败再抛带排查产物的明确错误，避免 10s 直接超时误报失败。
+    """
+    for attempt in range(KUAISHOU_PAGE_RELOAD_ATTEMPTS + 1):
+        button = page.locator(KUAISHOU_UPLOAD_BTN_SELECTOR).first
+        try:
+            await button.wait_for(state="visible", timeout=KUAISHOU_PAGE_READY_TIMEOUT)
+            if attempt:
+                kuaishou_logger.success(_msg("🥳", f"刷新 {attempt} 次后上传页已加载完成"))
+            return button
+        except Exception:
+            if attempt >= KUAISHOU_PAGE_RELOAD_ATTEMPTS:
+                break
+            kuaishou_logger.warning(_msg(
+                "😵",
+                f"上传页 {(attempt + 1) * KUAISHOU_PAGE_READY_TIMEOUT // 1000} 秒未加载出上传按钮，"
+                "页面卡在加载中，自动刷新重试",
+            ))
+            try:
+                await page.reload(wait_until="domcontentloaded", timeout=60000)
+            except Exception as exc:
+                kuaishou_logger.warning(_msg("😵", f"刷新上传页失败: {exc}"))
+            await page.wait_for_timeout(1500)
+
+    dbg = await _dump_page_debug(page, tag)
+    raise RuntimeError(
+        "快手发布页始终没有加载出「上传」按钮（页面卡在加载中）。"
+        f"通常是本机到快手静态资源 CDN 的网络不稳，稍后重试即可；排查产物已保存到 {dbg}"
+    )
 
 
 async def _focus_desc_editor(page) -> None:
@@ -222,11 +360,14 @@ async def _is_ks_login_page_gone(page: Page) -> bool:
 
 
 async def cookie_auth(account_file):
+    # 工作台发布时已校验过登录态，置 SAU_SKIP_COOKIE_CHECK=1 可跳过这次额外的浏览器校验
+    if os.environ.get("SAU_SKIP_COOKIE_CHECK") == "1":
+        return True
     async with async_playwright() as playwright:
         if LOCAL_CHROME_PATH:
-            browser = await playwright.chromium.launch(headless=True, executable_path=LOCAL_CHROME_PATH)
+            browser = await playwright.chromium.launch(headless=True, executable_path=LOCAL_CHROME_PATH, args=["--no-proxy-server"])
         else:
-            browser = await playwright.chromium.launch(headless=True, channel="chromium")
+            browser = await playwright.chromium.launch(headless=True, channel="chromium", args=["--no-proxy-server"])
         try:
             context = await browser.new_context(storage_state=account_file)
             context = await set_init_script(context)
@@ -245,10 +386,9 @@ async def cookie_auth(account_file):
                 kuaishou_logger.info(_msg("🥹", "cookie 已失效（介绍页）"))
                 return False
 
-            # 正向证明：上传按钮存在 = 真正已登录
+            # 正向证明：上传按钮存在 = 真正已登录（页面卡加载时会自动刷新重试，避免误判失效）
             try:
-                upload_btn = page.locator("button[class^='_upload-btn']")
-                await upload_btn.wait_for(state="visible", timeout=10000)
+                await _wait_for_upload_button(page, "check")
                 kuaishou_logger.success(_msg("🥳", "cookie 有效"))
                 return True
             except Exception:
@@ -298,9 +438,9 @@ async def get_ks_cookie(
             should_close_context = False
         else:
             if LOCAL_CHROME_PATH:
-                browser = await playwright.chromium.launch(headless=headless, executable_path=LOCAL_CHROME_PATH)
+                browser = await playwright.chromium.launch(headless=headless, executable_path=LOCAL_CHROME_PATH, args=_THROTTLE_ARGS)
             else:
-                browser = await playwright.chromium.launch(headless=headless, channel="chromium")
+                browser = await playwright.chromium.launch(headless=headless, channel="chromium", args=_THROTTLE_ARGS)
             context = await browser.new_context()
             should_close_context = True
         context = await set_init_script(context)
@@ -624,11 +764,13 @@ class KSVideo(KSBaseUploader):
             browser = await playwright.chromium.launch(
                 headless=self.headless,
                 executable_path=self.local_executable_path,
+                args=_THROTTLE_ARGS,
             )
         else:
             browser = await playwright.chromium.launch(
                 headless=self.headless,
                 channel="chromium",
+                args=_THROTTLE_ARGS,
             )
         context = await browser.new_context(storage_state=self.account_file)
         context = await set_init_script(context)
@@ -641,8 +783,7 @@ class KSVideo(KSBaseUploader):
             kuaishou_logger.info(_msg("🧭", "小人正在赶往快手上传主页"))
             await page.wait_for_url(KUAISHOU_UPLOAD_URL_PATTERN)
 
-            upload_button = page.locator("button[class^='_upload-btn']")
-            await upload_button.wait_for(state="visible", timeout=10000)
+            upload_button = await _wait_for_upload_button(page)
 
             async with page.expect_file_chooser() as fc_info:
                 await upload_button.click()
@@ -650,6 +791,9 @@ class KSVideo(KSBaseUploader):
             await file_chooser.set_files(self.file_path)
 
             await asyncio.sleep(2)
+
+            # 部分账号选完文件后会立刻弹「手机号码验证」，不填验证码上传会一直停在 0%
+            await _handle_sms_dialog(page)
 
             know_button = page.locator('button[type="button"] span:text("我知道了")').first
             try:
@@ -680,6 +824,12 @@ class KSVideo(KSBaseUploader):
             retry_count = 0
             while loop.time() < upload_deadline:
                 try:
+                    # 上传过程中也可能再弹手机号验证，弹窗挡着时上传进度会一直卡住
+                    if await _handle_sms_dialog(page):
+                        upload_deadline = loop.time() + KUAISHOU_UPLOAD_TIMEOUT_SECONDS
+                        retry_count = 0
+                        continue
+
                     number = await page.locator("text=上传中").count()
                     if number == 0:
                         kuaishou_logger.success(_msg("🥳", "视频已经传完啦"))
@@ -692,7 +842,12 @@ class KSVideo(KSBaseUploader):
                         await self.handle_upload_error(page)
 
                     await asyncio.sleep(2)
+                except RuntimeError:
+                    # 验证码超时这类明确错误要往上抛，不能被"重试"吞掉
+                    raise
                 except Exception as exc:
+                    if "has been closed" in str(exc):
+                        raise RuntimeError("快手页面/浏览器已被关闭，发布中断") from exc
                     kuaishou_logger.warning(_msg("😵", f"检查上传状态时出错，小人继续重试: {exc}"))
                     await asyncio.sleep(2)
                 retry_count += 1
@@ -707,6 +862,9 @@ class KSVideo(KSBaseUploader):
 
             if self.publish_strategy == KUAISHOU_PUBLISH_STRATEGY_SCHEDULED and self.publish_date != 0:
                 await self.set_schedule_time(page, self.publish_date)
+
+            # 发布前再确认一次：验证弹窗挡着时「发布」按钮点不动
+            await _handle_sms_dialog(page)
 
             last_publish_error = None
             for attempt in range(1, KUAISHOU_PUBLISH_ATTEMPTS + 1):
@@ -885,11 +1043,13 @@ class KSNote(KSBaseUploader):
             browser = await playwright.chromium.launch(
                 headless=self.headless,
                 executable_path=self.local_executable_path,
+                args=_THROTTLE_ARGS,
             )
         else:
             browser = await playwright.chromium.launch(
                 headless=self.headless,
                 channel="chromium",
+                args=_THROTTLE_ARGS,
             )
         context = await browser.new_context(storage_state=self.account_file)
         context = await set_init_script(context)

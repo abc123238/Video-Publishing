@@ -24,6 +24,19 @@ from utils.log import douyin_logger
 DOUYIN_PUBLISH_STRATEGY_IMMEDIATE = "immediate"
 DOUYIN_PUBLISH_STRATEGY_SCHEDULED = "scheduled"
 
+# 有头浏览器窗口被遮挡/最小化/桌面会话不活跃时，Chromium 会节流后台标签的定时器和渲染，
+# 导致发布页表单迟迟不挂载、白白等到超时。显式关掉这些节流，保证页面正常加载。
+_THROTTLE_ARGS = [
+    "--disable-background-timer-throttling",
+    "--disable-backgrounding-occluded-windows",
+    "--disable-renderer-backgrounding",
+    "--disable-features=CalculateNativeWinOcclusion",
+    # 绕过系统代理直连：本机若装了会改写系统代理的软件（实测是 127.0.0.1:65532 的
+    # nano），Chromium 会跟着走代理，抖音上传 CDN 经代理会一直「上传失败，重新上传」。
+    # 关掉系统代理后直连一切正常，所以这里让浏览器无视系统代理。
+    "--no-proxy-server",
+]
+
 
 def _msg(emoji: str, text: str) -> str:
     return f"{emoji} {text}"
@@ -98,6 +111,15 @@ async def _emit_qrcode_callback(qrcode_callback, payload: dict):
         await callback_result
 
 
+async def _emit_status_callback(status_callback, payload: dict):
+    """把登录过程中的非二维码状态（加载中 / 需要二次验证等）回传给调用方，供网页提示。"""
+    if not status_callback:
+        return
+    result = status_callback(payload)
+    if inspect.isawaitable(result):
+        await result
+
+
 def _build_login_result(success: bool, status: str, message: str, account_file: str, qrcode: dict | None = None, current_url: str = "") -> dict:
     return {
         "success": success,
@@ -112,9 +134,12 @@ def _build_login_result(success: bool, status: str, message: str, account_file: 
 async def cookie_auth(account_file):
     if not os.path.exists(account_file):
         return False
+    # 工作台发布时已校验过登录态，置 SAU_SKIP_COOKIE_CHECK=1 可跳过这次额外的浏览器校验
+    if os.environ.get("SAU_SKIP_COOKIE_CHECK") == "1":
+        return True
 
     use_headless = os.environ.get("DOUYIN_COOKIE_AUTH_HEADLESS", "true").lower() in ("1", "true", "yes")
-    launch_kwargs = {"headless": use_headless, "channel": "chromium", "args": ["--no-sandbox", "--disable-blink-features=AutomationControlled"]}
+    launch_kwargs = {"headless": use_headless, "channel": "chromium", "args": ["--no-sandbox", "--disable-blink-features=AutomationControlled", *_THROTTLE_ARGS]}
     for _attempt in range(3):
         async with async_playwright() as playwright:
             browser = await playwright.chromium.launch(**launch_kwargs)
@@ -134,13 +159,15 @@ async def cookie_auth(account_file):
     return False
 
 
-async def douyin_setup(account_file, handle=False, return_detail=False, qrcode_callback=None, headless: bool = LOCAL_CHROME_HEADLESS, cdp_url: str | None = None):
-    if not os.path.exists(account_file) or not await cookie_auth(account_file):
+async def douyin_setup(account_file, handle=False, return_detail=False, qrcode_callback=None, headless: bool = LOCAL_CHROME_HEADLESS, cdp_url: str | None = None, status_callback=None, force_login: bool = False):
+    # force_login=True 用于网页「扫码登录」：用户明确要重新扫码，就不必先开一个
+    # 无头浏览器做 cookie 预校验（那会白白多一次浏览器启动+导航，二维码迟迟不出）。
+    if force_login or not os.path.exists(account_file) or not await cookie_auth(account_file):
         if not handle:
             result = _build_login_result(False, "cookie_invalid", "cookie文件不存在或已失效", account_file)
             return result if return_detail else False
-        douyin_logger.info(_msg("🥹", "cookie 失效了，准备打开浏览器重新登录"))
-        result = await douyin_cookie_gen(account_file, qrcode_callback=qrcode_callback, headless=headless, cdp_url=cdp_url)
+        douyin_logger.info(_msg("🥹", "准备打开浏览器扫码登录"))
+        result = await douyin_cookie_gen(account_file, qrcode_callback=qrcode_callback, headless=headless, cdp_url=cdp_url, status_callback=status_callback)
         return result if return_detail else result["success"]
 
     result = _build_login_result(True, "cookie_valid", "cookie有效", account_file)
@@ -151,7 +178,9 @@ async def _extract_douyin_qrcode_src(page: Page) -> str:
     # 等 SPA 加载完成（不只等"扫码登录"文字，否则抖音慢加载时 30s 就超时）。
     # 给 domcontentloaded 后足够时间让客户端 JS 注入登录卡。
     try:
-        await page.wait_for_load_state("networkidle", timeout=15000)
+        # 之前等满 15s networkidle 才能出码，明显偏慢；缩短到 4s，
+        # 后续对「扫码登录」文字/二维码元素的显式等待照样兜住慢加载。
+        await page.wait_for_load_state("networkidle", timeout=4000)
     except Exception:
         pass
     scan_login_tab = page.get_by_text("扫码登录", exact=True).first
@@ -231,24 +260,33 @@ async def _is_douyin_login_completed(page: Page) -> bool:
     return True
 
 
-async def _wait_for_douyin_login(page: Page, account_file: str, qrcode_info: dict, qrcode_callback=None, poll_interval: int = 3, max_checks: int = 100) -> dict:
+async def _wait_for_douyin_login(page: Page, account_file: str, qrcode_info: dict, qrcode_callback=None, poll_interval: int = 3, max_checks: int = 100, status_callback=None) -> dict:
     qrcode_path = Path(qrcode_info["image_path"]) if qrcode_info.get("image_path") else None
-    original_url = page.url
     saw_2fa = False
     for _ in range(max_checks):
         if await _is_douyin_login_completed(page):
             douyin_logger.info(_msg("🥳", f"扫码成功，已经跳转到登录后页面: {page.url}"))
             return _build_login_result(True, "success", "抖音扫码登录成功", account_file, qrcode_info, page.url)
 
-        # URL 变化 + sessionid 未到位 → 二验流程，继续等
-        if page.url != original_url and not await _is_douyin_login_completed(page):
-            sms_input = page.locator('input[placeholder*="验证码"], input[type="tel"], input[placeholder*="短信"], input[placeholder*="手机号"]')
-            if await sms_input.count() > 0:
+        # 扫码后抖音常弹「短信/安全二次验证」。以前只在 URL 变化时检测、且只打日志，
+        # 网页端完全收不到提示，于是页面一直停在"请扫码"。这里改为按"验证码输入框可见"
+        # 判断（登录页自带的隐藏手机号框不会误触发），并回传状态给网页。
+        sms_input = page.locator('input[placeholder*="验证码"], input[type="tel"], input[placeholder*="短信"], input[placeholder*="手机号"]')
+        if await sms_input.count() > 0:
+            try:
+                sms_visible = await sms_input.first.is_visible()
+            except Exception:
+                sms_visible = False
+            if sms_visible:
                 if not saw_2fa:
-                    douyin_logger.warning(_msg("⚠️", f"检测到抖音短信/安全二次验证，请在弹出的浏览器中手动输入。等待 sessionid ({_}/{max_checks})"))
+                    douyin_logger.warning(_msg("⚠️", "检测到抖音短信/安全二次验证，请在弹出的浏览器中完成验证"))
+                    await _emit_status_callback(status_callback, {
+                        "state": "verify",
+                        "message": "抖音要求短信/安全验证：请在弹出的浏览器窗口里完成验证码，完成后会自动继续，无需重新扫码。",
+                    })
                     saw_2fa = True
-            await asyncio.sleep(poll_interval)
-            continue
+                await asyncio.sleep(poll_interval)
+                continue
 
         expired_box = page.get_by_text("二维码失效", exact=True).locator("..").first
         if await expired_box.count() and await expired_box.is_visible():
@@ -265,10 +303,11 @@ async def _wait_for_douyin_login(page: Page, account_file: str, qrcode_info: dic
 async def douyin_cookie_gen(
     account_file,
     qrcode_callback=None,
-    poll_interval: int = 2,
-    max_checks: int = 60,
+    poll_interval: float = 0.6,
+    max_checks: int = 200,
     headless: bool = LOCAL_CHROME_HEADLESS,
     cdp_url: str | None = None,
+    status_callback=None,
 ):
     async with async_playwright() as playwright:
         if cdp_url:
@@ -276,7 +315,7 @@ async def douyin_cookie_gen(
             context = browser.contexts[0] if browser.contexts else await browser.new_context()
             should_close_context = False
         else:
-            browser = await playwright.chromium.launch(headless=headless, channel="chromium")
+            browser = await playwright.chromium.launch(headless=headless, channel="chromium", args=_THROTTLE_ARGS)
             context = await browser.new_context()
             should_close_context = True
         context = await set_init_script(context)
@@ -284,9 +323,12 @@ async def douyin_cookie_gen(
         result = _build_login_result(False, "failed", "抖音登录失败", account_file)
         try:
             page = await context.new_page()
+            await _emit_status_callback(status_callback, {"state": "loading", "message": "浏览器已打开，正在加载抖音登录页并获取二维码…"})
             await page.goto("https://creator.douyin.com/")
             qrcode_info = await _save_douyin_qrcode(page, account_file, qrcode_callback=qrcode_callback)
             qrcode_path = Path(qrcode_info["image_path"]) if qrcode_info.get("image_path") else None
+            if not qrcode_info.get("image_data_url"):
+                await _emit_status_callback(status_callback, {"state": "browser_qr", "message": "没取到网页里的二维码图片，请直接在刚弹出的浏览器窗口中用抖音 App 扫码。"})
             douyin_logger.info(_msg("🧍", "请扫码，小人正在耐心等待登录完成"))
             result = await _wait_for_douyin_login(
                 page,
@@ -295,9 +337,10 @@ async def douyin_cookie_gen(
                 qrcode_callback=qrcode_callback,
                 poll_interval=poll_interval,
                 max_checks=max_checks,
+                status_callback=status_callback,
             )
             if result["success"]:
-                await asyncio.sleep(2)
+                await asyncio.sleep(0.5)
                 await context.storage_state(path=account_file)
                 # 登录已通过"发布视频"确认成功、storage_state 刚从已登录浏览器抓下来，
                 # 不再用 flaky 的浏览器重检（那正是导致成功被误判为失败的老 bug）。
@@ -973,147 +1016,189 @@ class DouYinVideo(DouYinBaseUploader):
         await self.validate_upload_args()
         douyin_logger.info(_msg("🥳", "上传前检查通过"))
 
-        browser = await playwright.chromium.launch(headless=self.headless, channel="chromium", args=["--no-sandbox", "--disable-blink-features=AutomationControlled"])
+        browser = await playwright.chromium.launch(headless=self.headless, channel="chromium", args=["--no-sandbox", "--disable-blink-features=AutomationControlled", *_THROTTLE_ARGS])
         context = await browser.new_context(
             storage_state=f"{self.account_file}",
             permissions=["geolocation"],
         )
         context = await set_init_script(context)
 
-        page = await context.new_page()
-        await page.goto("https://creator.douyin.com/creator-micro/content/upload", wait_until="domcontentloaded", timeout=90000)
-        douyin_logger.info(_msg("🏃", f"小人开始搬运视频: {self.title}.mp4"))
-        douyin_logger.info(_msg("🧭", "小人正在赶往上传主页"))
-        await page.wait_for_url("https://creator.douyin.com/creator-micro/content/upload", timeout=90000)
-
-        # ── 进入页面后可能弹身份验证（短信验证码）或被踢到登录页 ──
-        await page.wait_for_timeout(2000)
-
-        # 确认已经在上传页（非登录页），再找上传 input
-        # 用更精确的选择器避免匹配到登录表单的 input
-        upload_input = page.locator("input.upload-btn-input, div[class^='container'] input[accept]").first
-        if not await upload_input.count():
-            # 兜底：排除登录页的 input
-            upload_input = page.locator("div[class^='container'] input[type='file'], div[class^='container'] input.upload-input").first
-        if not await upload_input.count():
-            # 最终兜底
-            upload_input = page.locator("div[class^='container'] input").first
-        await upload_input.wait_for(state="attached", timeout=60000)
-        await upload_input.set_input_files(self.file_path)
-
-        while True:
+        try:
+            page = await context.new_page()
+            # 抖音上传依赖从 blob URL 创建的 Web Worker（切片/加密切片）。抖音下发的 CSP
+            # 的 script-src/worker-src 不含 blob:，浏览器会拦截 worker 创建，导致页面卡住
+            # 约 50 秒后报「上传失败，重新上传」，且全程不发上传请求。用 CDP 关掉本页 CSP
+            # 执行（Page.setBypassCSP），worker 才能正常创建，上传随即开始。实测上传 1 秒完成。
             try:
-                await page.wait_for_url(
-                    "https://creator.douyin.com/creator-micro/content/publish?enter_from=publish_page",
-                    timeout=3000,
-                )
-                douyin_logger.info(_msg("🥳", "已经进入 version_1 发布页面"))
-                break
-            except Exception:
+                cdp = await context.new_cdp_session(page)
+                await cdp.send("Page.setBypassCSP", {"enabled": True})
+                douyin_logger.info(_msg("🛡️", "已为该页关闭 CSP，放行上传用的 blob Worker"))
+            except Exception as e:
+                douyin_logger.warning(_msg("⚠️", f"关闭 CSP 失败（上传可能受影响）: {e}"))
+            await page.goto("https://creator.douyin.com/creator-micro/content/upload", wait_until="domcontentloaded", timeout=90000)
+            douyin_logger.info(_msg("🏃", f"小人开始搬运视频: {self.title}.mp4"))
+            douyin_logger.info(_msg("🧭", "小人正在赶往上传主页"))
+            await page.wait_for_url("https://creator.douyin.com/creator-micro/content/upload", timeout=90000)
+
+            # ── 进入页面后可能弹身份验证（短信验证码）或被踢到登录页 ──
+            await page.wait_for_timeout(2000)
+
+            # 确认已经在上传页（非登录页），再找上传 input
+            # 用更精确的选择器避免匹配到登录表单的 input
+            upload_input = page.locator("input.upload-btn-input, div[class^='container'] input[accept]").first
+            if not await upload_input.count():
+                # 兜底：排除登录页的 input
+                upload_input = page.locator("div[class^='container'] input[type='file'], div[class^='container'] input.upload-input").first
+            if not await upload_input.count():
+                # 最终兜底
+                upload_input = page.locator("div[class^='container'] input").first
+            await upload_input.wait_for(state="attached", timeout=60000)
+            await upload_input.set_input_files(self.file_path)
+
+            while True:
                 try:
                     await page.wait_for_url(
-                        "https://creator.douyin.com/creator-micro/content/post/video?enter_from=publish_page",
+                        "https://creator.douyin.com/creator-micro/content/publish?enter_from=publish_page",
                         timeout=3000,
                     )
-                    douyin_logger.info(_msg("🥳", "已经进入 version_2 发布页面"))
+                    douyin_logger.info(_msg("🥳", "已经进入 version_1 发布页面"))
                     break
                 except Exception:
-                    douyin_logger.debug(_msg("🧍", "还没进到视频发布页面，小人继续等一会"))
+                    try:
+                        await page.wait_for_url(
+                            "https://creator.douyin.com/creator-micro/content/post/video?enter_from=publish_page",
+                            timeout=3000,
+                        )
+                        douyin_logger.info(_msg("🥳", "已经进入 version_2 发布页面"))
+                        break
+                    except Exception:
+                        douyin_logger.debug(_msg("🧍", "还没进到视频发布页面，小人继续等一会"))
+                        await asyncio.sleep(0.5)
+
+            await asyncio.sleep(1)
+            douyin_logger.info(_msg("✍️", "小人开始填标题、描述和话题"))
+            await self.fill_title_and_description(page, self.title, self.desc, self.tags)
+            douyin_logger.info(_msg("🏷️", f"小人一共贴了 {len(self.tags)} 个话题"))
+
+            fail_dumped = {"shot": False}
+            while True:
+                try:
+                    number = await page.locator('[class^="long-card"] div:has-text("重新上传")').count()
+                    if number > 0:
+                        douyin_logger.success(_msg("🥳", "视频已经传完啦"))
+                        break
+                    douyin_logger.info(_msg("🏃", "小人正在努力上传视频"))
+                    await asyncio.sleep(2)
+                    if await page.locator('div.progress-div > div:has-text("上传失败")').count():
+                        # 把抖音页面上的真实报错（进度区文字 + 弹层提示）抓下来，
+                        # 并在第一次失败时存一张截图，便于判断到底是账号限制还是文件问题
+                        reason = ""
+                        try:
+                            reason = (await page.locator('div.progress-div').first.inner_text()).strip()
+                        except Exception:
+                            pass
+                        try:
+                            toasts = await page.locator(
+                                '[class*="toast" i], [class*="semi-toast" i], [role="alert"]'
+                            ).all_inner_texts()
+                            toasts = [t.strip() for t in toasts if t and t.strip()]
+                            if toasts:
+                                reason = (reason + " | " + " / ".join(toasts)).strip(" |")
+                        except Exception:
+                            pass
+                        if not fail_dumped["shot"]:
+                            fail_dumped["shot"] = True
+                            try:
+                                shot = os.path.join(BASE_DIR, "douyin_upload_fail.png")
+                                await page.screenshot(path=shot, full_page=False)
+                                reason = (reason + f" | 截图:{shot}").strip(" |")
+                            except Exception:
+                                pass
+                        douyin_logger.error(_msg("😵", f"检测到上传失败，小人准备重试。页面提示：{reason[:300] or '（无文字）'}"))
+                        await self.handle_upload_error(page)
+                except Exception:
+                    douyin_logger.debug(_msg("🧍", "小人还在等视频上传完成"))
+                    await asyncio.sleep(2)
+
+            if self.productLink and self.productTitle:
+                douyin_logger.info(_msg("🛒", "小人正在设置商品链接"))
+                await self.set_product_link(page, self.productLink, self.productTitle)
+                douyin_logger.info(_msg("🥳", "商品链接设置完成"))
+
+            # 自主声明：默认不设声明；只有调用方显式传入 --declaration 时，才打开弹窗选择对应类型。
+            # （apply_self_declaration 内部：声明为空会直接 return，不改动页面。）
+            await self.apply_self_declaration(page)
+
+            # 先归集：此时尚未打开封面弹窗，避免 dy-creator-content-portal 封面浮层拦截合集下拉
+            # （实测：封面弹窗在 headless 下常滞留"检测中"未关闭，会盖住"添加合集"下拉）
+            await self.apply_collection(page)
+
+            # 再设封面（放最后，关掉弹窗，避免残留浮层挡住发布按钮）
+            await self.set_thumbnail(page)
+
+            third_part_element = '[class^="info"] > [class^="first-part"] div div.semi-switch'
+            if await page.locator(third_part_element).count():
+                if "semi-switch-checked" not in await page.eval_on_selector(third_part_element, "div => div.className"):
+                    await page.locator(third_part_element).locator("input.semi-switch-native-control").click()
+
+            if self.publish_strategy == DOUYIN_PUBLISH_STRATEGY_SCHEDULED and self.publish_date != 0:
+                await self.set_schedule_time_douyin(page, self.publish_date)
+
+            sms_prompt_logged = False
+            while True:
+                try:
+                    # 移除会拦截发布按钮点击的新手引导/话题下拉浮层
+                    await page.evaluate(
+                        "() => { document.querySelectorAll('.shepherd-element, .shepherd-modal-overlay-container, [class*=\"mention-wrapper\"]').forEach(e => e.remove()); }"
+                    )
+                    # 检测并处理短信验证码弹窗
+                    sms_input = page.locator('input[placeholder*="验证码"], input[type="tel"], input[placeholder*="短信"], input[placeholder*="手机号"]').first
+                    if await sms_input.count() and await sms_input.is_visible():
+                        douyin_logger.warning(_msg("📱", "检测到短信验证码弹窗"))
+                        # 点击「获取验证码」按钮（仅首次）
+                        get_code_btn = page.get_by_text("获取验证码").first
+                        if await get_code_btn.count() and await get_code_btn.is_visible():
+                            await get_code_btn.click()
+                            douyin_logger.info(_msg("📤", "已点击「获取验证码」，请查看手机短信"))
+                        code_file = os.environ.get("SAU_VERIFY_CODE_FILE") or os.path.join(BASE_DIR, "verify_code.txt")
+                        code = await _read_verify_code(code_file)
+                        if code:
+                            sms_prompt_logged = False
+                            await self._submit_sms_verify_code(page, sms_input, code, code_file)
+                        elif not sms_prompt_logged:
+                            douyin_logger.warning(_msg("⏳", f"等待验证码输入；可在交互终端直接输入，或写入文件: {code_file}"))
+                            sms_prompt_logged = True
+
+                    # ── 正常发布流程 ──
+                    publish_button = page.get_by_role("button", name="发布", exact=True)
+                    if await publish_button.count():
+                        await publish_button.click(force=True)
+                    await page.wait_for_url(
+                        "https://creator.douyin.com/creator-micro/content/manage**",
+                        timeout=3000,
+                    )
+                    douyin_logger.success(_msg("🥳", "视频发布成功，小人开心收工"))
+                    break
+                except Exception:
+                    await self.handle_auto_video_cover(page)
+                    douyin_logger.info(_msg("🏃", "小人正在冲刺发布视频"))
+                    if self.debug:
+                        await page.screenshot(full_page=True)
                     await asyncio.sleep(0.5)
 
-        await asyncio.sleep(1)
-        douyin_logger.info(_msg("✍️", "小人开始填标题、描述和话题"))
-        await self.fill_title_and_description(page, self.title, self.desc, self.tags)
-        douyin_logger.info(_msg("🏷️", f"小人一共贴了 {len(self.tags)} 个话题"))
-
-        while True:
+            await context.storage_state(path=self.account_file)
+            douyin_logger.success(_msg("🥳", "cookie 更新完毕"))
+            await asyncio.sleep(2)
+        finally:
+            # 无论成功失败都关闭浏览器；单步失败不影响另一步，也不吞掉原始异常
             try:
-                number = await page.locator('[class^="long-card"] div:has-text("重新上传")').count()
-                if number > 0:
-                    douyin_logger.success(_msg("🥳", "视频已经传完啦"))
-                    break
-                douyin_logger.info(_msg("🏃", "小人正在努力上传视频"))
-                await asyncio.sleep(2)
-                if await page.locator('div.progress-div > div:has-text("上传失败")').count():
-                    douyin_logger.error(_msg("😵", "检测到上传失败，小人准备重试"))
-                    await self.handle_upload_error(page)
+                await context.close()
             except Exception:
-                douyin_logger.debug(_msg("🧍", "小人还在等视频上传完成"))
-                await asyncio.sleep(2)
-
-        if self.productLink and self.productTitle:
-            douyin_logger.info(_msg("🛒", "小人正在设置商品链接"))
-            await self.set_product_link(page, self.productLink, self.productTitle)
-            douyin_logger.info(_msg("🥳", "商品链接设置完成"))
-
-        # 自主声明：本项目成片含 AI 生成内容（TTS 配音 / AI 字幕 / AI 前贴片），
-        # 按平台合规如实选「内容由AI生成」（与转载等并列，单选，无二级选项、无需填来源）。
-        if not self.declaration:
-            self.declaration = "内容由AI生成"
-        await self.apply_self_declaration(page)
-
-        # 先归集：此时尚未打开封面弹窗，避免 dy-creator-content-portal 封面浮层拦截合集下拉
-        # （实测：封面弹窗在 headless 下常滞留"检测中"未关闭，会盖住"添加合集"下拉）
-        await self.apply_collection(page)
-
-        # 再设封面（放最后，关掉弹窗，避免残留浮层挡住发布按钮）
-        await self.set_thumbnail(page)
-
-        third_part_element = '[class^="info"] > [class^="first-part"] div div.semi-switch'
-        if await page.locator(third_part_element).count():
-            if "semi-switch-checked" not in await page.eval_on_selector(third_part_element, "div => div.className"):
-                await page.locator(third_part_element).locator("input.semi-switch-native-control").click()
-
-        if self.publish_strategy == DOUYIN_PUBLISH_STRATEGY_SCHEDULED and self.publish_date != 0:
-            await self.set_schedule_time_douyin(page, self.publish_date)
-
-        sms_prompt_logged = False
-        while True:
+                pass
             try:
-                # 移除会拦截发布按钮点击的新手引导/话题下拉浮层
-                await page.evaluate(
-                    "() => { document.querySelectorAll('.shepherd-element, .shepherd-modal-overlay-container, [class*=\"mention-wrapper\"]').forEach(e => e.remove()); }"
-                )
-                # 检测并处理短信验证码弹窗
-                sms_input = page.locator('input[placeholder*="验证码"], input[type="tel"], input[placeholder*="短信"], input[placeholder*="手机号"]').first
-                if await sms_input.count() and await sms_input.is_visible():
-                    douyin_logger.warning(_msg("📱", "检测到短信验证码弹窗"))
-                    # 点击「获取验证码」按钮（仅首次）
-                    get_code_btn = page.get_by_text("获取验证码").first
-                    if await get_code_btn.count() and await get_code_btn.is_visible():
-                        await get_code_btn.click()
-                        douyin_logger.info(_msg("📤", "已点击「获取验证码」，请查看手机短信"))
-                    code_file = os.path.join(BASE_DIR, "verify_code.txt")
-                    code = await _read_verify_code(code_file)
-                    if code:
-                        sms_prompt_logged = False
-                        await self._submit_sms_verify_code(page, sms_input, code, code_file)
-                    elif not sms_prompt_logged:
-                        douyin_logger.warning(_msg("⏳", f"等待验证码输入；可在交互终端直接输入，或写入文件: {code_file}"))
-                        sms_prompt_logged = True
-
-                # ── 正常发布流程 ──
-                publish_button = page.get_by_role("button", name="发布", exact=True)
-                if await publish_button.count():
-                    await publish_button.click(force=True)
-                await page.wait_for_url(
-                    "https://creator.douyin.com/creator-micro/content/manage**",
-                    timeout=3000,
-                )
-                douyin_logger.success(_msg("🥳", "视频发布成功，小人开心收工"))
-                break
+                await browser.close()
             except Exception:
-                await self.handle_auto_video_cover(page)
-                douyin_logger.info(_msg("🏃", "小人正在冲刺发布视频"))
-                if self.debug:
-                    await page.screenshot(full_page=True)
-                await asyncio.sleep(0.5)
-
-        await context.storage_state(path=self.account_file)
-        douyin_logger.success(_msg("🥳", "cookie 更新完毕"))
-        await asyncio.sleep(2)
-        await context.close()
-        await browser.close()
+                pass
 
     async def douyin_upload_video(self):
         async with async_playwright() as playwright:
@@ -1232,7 +1317,7 @@ class DouYinNote(DouYinBaseUploader):
         await self.validate_upload_args()
         douyin_logger.info(_msg("🥳", "图文上传前检查通过"))
 
-        browser = await playwright.chromium.launch(headless=self.headless, channel="chromium", args=["--no-sandbox", "--disable-blink-features=AutomationControlled"])
+        browser = await playwright.chromium.launch(headless=self.headless, channel="chromium", args=["--no-sandbox", "--disable-blink-features=AutomationControlled", *_THROTTLE_ARGS])
         context = await browser.new_context(
             storage_state=f"{self.account_file}",
             permissions=["geolocation"],
@@ -1242,6 +1327,12 @@ class DouYinNote(DouYinBaseUploader):
         upload_success = False
         try:
             page = await context.new_page()
+            # 同视频上传：抖音页面靠 blob Worker 处理素材，CSP 会拦截，用 CDP 关掉本页 CSP。
+            try:
+                cdp = await context.new_cdp_session(page)
+                await cdp.send("Page.setBypassCSP", {"enabled": True})
+            except Exception as e:
+                douyin_logger.warning(_msg("⚠️", f"关闭 CSP 失败（图文上传可能受影响）: {e}"))
             await page.goto("https://creator.douyin.com/creator-micro/content/upload", wait_until="domcontentloaded", timeout=90000)
             douyin_logger.info(_msg("🧭", "小人正在赶往图文发布页"))
             await page.wait_for_url("https://creator.douyin.com/creator-micro/content/upload", timeout=90000)

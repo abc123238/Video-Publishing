@@ -195,3 +195,22 @@ videoFile
 
 # 本地个人使用的浏览器自动化开发 Skill，不随开源仓库发布
 /skills/browser-automation-dev/
+
+# 内部发布工作台的本地数据与上传素材
+/internal_console/data/
+
+# 工作台内附的第三方隧道工具与日志（二进制 + 可能含隧道 token/内网地址）
+/internal_console/tools/
+
+# WorkBuddy 会话记忆（含本机路径与项目细节）
+/.workbuddy/
+
+# 抖音故障排查截图（可能露出账号）
+/douyin_upload_fail.png
+
+# 公司宣传素材（内容敏感，不随开源发布）
+/videos/promo_*.mp4
+
+# 便携包构建产物
+/dist/
+/视频发布工作台.zip

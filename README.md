@@ -1,5 +1,98 @@
 # Video-Publishing
 
-本项目基于 [dreammis/social-auto-upload](https://github.com/dreammis/social-auto-upload) 开发。
+内部**视频发布工作台**：网页提交素材 → 自动发布到抖音 / 视频号 / 快手 / 小红书 / B站 → 回执留痕，无审核环节。
 
-内部发布工作台的用法见 [internal_console/README.md](./internal_console/README.md)。
+本项目基于 [dreammis/social-auto-upload](https://github.com/dreammis/social-auto-upload)（MIT）开发：平台操作全部复用其 `sau` CLI，工作台只负责「提交—调度—留痕」，因此上游升级平台适配时，这里基本无需改动。
+
+---
+
+## 功能特性
+
+- **一站式提交**：一个网页上传视频，勾选平台，分别为每个平台填写标题/描述/标签，一键进入发布队列。
+- **按平台并发**：同一平台的登录态是同一份 cookie，无法并行，执行器按平台加锁（同平台串行、不同平台并行），总耗时≈最慢平台。
+- **账号状态可视化**：自动识别登录态（文件、关键 cookie、上次在线校验）并分档提示；后台默认每 24 小时无头在线校验一次，发布时自动让路。
+- **网页扫码登录**：抖音 / 视频号 / 快手 / 小红书在弹层里直接扫码，无需登服务器敲命令；B站走 `biliup` 终端登录。
+- **短信验证码回填**：抖音触发短信验证时，任务详情页弹出输入框，几秒内填入即继续；超时（默认 240s）自动中断并标失败，不空转。
+- **登录鉴权与留痕**：密码 PBKDF2 存储 + 会话鉴权，两种角色（submitter / admin），操作写入审计日志，登录失败防爆破。
+- **发布前统一转码**：Chromium 不带 HEVC/H.265 解码器，发布前自动把不兼容或过大的视频转成 H.264，避免「上传失败」。
+- **便携单机模式**：可打包成解压即用、免登录、只监听 `127.0.0.1` 的本地版本。
+
+## 支持平台
+
+| 平台 | CLI | 网页扫码登录 | 封面参数 | 主要限制 |
+|---|---|:---:|---|---|
+| 抖音 | `sau douyin` | ✅ | `--thumbnail-portrait`（3:4） | 标题建议 ≤55 字 |
+| 视频号 | `sau tencent` | ✅ | `--thumbnail-portrait`（3:4） | 可选短标题 / 原创分类 / 草稿 |
+| 快手 | `sau kuaishou` | ✅ | `--thumbnail` | 标题建议 ≤30 字 |
+| 小红书 | `sau xiaohongshu` | ✅ | `--thumbnail` | 标题建议 ≤20 字 |
+| B站 | `sau bilibili` | ❌ 需终端 | `--thumbnail`（建议 16:10） | **必填 `--tid` 分区**；标题 ≤80 字 |
+
+> 视频号对应 `sau tencent`，不是 `sau wechat`（后者是公众号图文）。
+
+## 目录结构
+
+```
+.
+├── sau_cli.py            # 上游统一 CLI 入口（sau）
+├── sau_commands/         # 各平台 CLI 命令
+├── uploader/             # 上游各平台发布实现
+├── internal_console/     # 本项目新增：内部发布工作台
+│   ├── app.py            #   FastAPI 路由：登录 / 提交 / 记录 / 账号
+│   ├── publisher.py      #   发布执行器：按平台并发调用 sau CLI
+│   ├── account_state.py  #   登录态识别与在线校验调度
+│   ├── media.py          #   发布前转码为 H.264
+│   ├── db.py / auth.py   #   SQLite 存储 / 密码与会话
+│   ├── run.py            #   uvicorn 启动入口
+│   └── static/index.html #   前端单页
+├── cookies/              # 各平台登录态（账号凭证，不入库）
+└── internal_console/data/  # 数据库 + 上传素材（不入库）
+```
+
+## 快速开始
+
+环境要求：**Python 3.11–3.12**、[uv](https://docs.astral.sh/uv/)。
+
+```powershell
+git clone https://github.com/abc123238/Video-Publishing.git
+cd Video-Publishing
+uv sync
+.\.venv\Scripts\Activate.ps1            # Windows；Git Bash 用 source .venv/Scripts/activate
+python -m internal_console.run          # 只允许本机访问，端口 8770
+```
+
+浏览器打开 <http://127.0.0.1:8770>。
+
+- 首次启动会在 `internal_console/data/server.log` 里打印 admin 的随机初始密码；
+- 错过可重置：`python -m internal_console.manage passwd admin "你的新密码"`
+- 让内网同事访问：`python -m internal_console.run 0.0.0.0 8770`（并放行防火墙 8770）。
+
+接着在「账号」页登记并扫码登录各平台账号，即可在「提交素材」页上传视频发布。
+完整的使用、账号接入、登录态识别、验证码、运维与部署细节见 **[internal_console/README.md](internal_console/README.md)**。
+
+## 相对上游的稳定性改进
+
+在复用上游发布能力的基础上，本仓库针对实际使用中踩到的坑做了修复：
+
+- **抖音上传被 CSP 拦截**：抖音下发的 CSP 不含 `blob:`，页面从 blob 创建的 Web Worker 被浏览器拦截，导致卡约 50 秒后报「上传失败，重新上传」且不发请求。已用 CDP `Page.setBypassCSP` 放行该页 Worker。
+- **超时杀整棵进程树**：发布超时不再只杀 python 子进程，而是 `taskkill /F /T` 连 Chromium 孙进程一起结束，避免残留。
+- **瞬时故障自动重试一次**：仅对网络/CSP 类瞬时错误重试；鉴权失效、验证码、超时等一律不重试，避免重复发帖。
+- **发布前统一转码 H.264**：Chromium 无 HEVC 解码器、超大文件易传失败，发布前探测并在必要时重编码。
+- **自主声明默认不声明**：仅在显式传入时选择声明类型，不再默认选择某一种。
+
+## 安全与使用边界
+
+- **仅限本机 / 内网**：默认只监听 `127.0.0.1`，工作台**没有 HTTPS**，登录虽做了防爆破（同一用户名连续失败 5 次锁定 5 分钟），但**不要映射到公网**。
+- **登录态即凭证**：`cookies/` 与 `internal_console/data/` 含账号登录态与业务数据，已被 `.gitignore` 排除，**切勿提交或外传**；离职交接按需删除并重新登录。
+- **仅用于自有账号、自有内容**：不做批量养号、代理轮换、指纹伪装，不做多平台同文案同时群发。
+- 五个平台都是**浏览器自动化**（B站走 `biliup`），平台改版或风控升级时可能失效，需要人工跟进修复；验证码、滑块、二次确认属常态，有头模式 + 人工兜底更稳。
+
+## 部署
+
+- **开机自启**：Windows「启动」文件夹放置 `service.vbs`，经 `service.pyw` 无窗口守护、退出 5 秒内自动拉起。
+- **内网共享**：设环境变量 `setx SAU_HOST 0.0.0.0` 后重启服务，同事访问 `http://<本机内网IP>:8770`。
+- **单机便携包**：`python internal_console/deploy/build_portable.py` 产出解压即用的包（内置 Python / 依赖 / Chromium / biliup）。
+- 换机器部署、依赖体检与体积清单见 [internal_console/deploy/部署手册.md](internal_console/deploy/部署手册.md)。
+
+## 致谢与许可
+
+本项目基于 [dreammis/social-auto-upload](https://github.com/dreammis/social-auto-upload) 开发，沿用其 [MIT License](LICENSE)（Copyright © 2023 dreammis）。

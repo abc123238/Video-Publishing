@@ -97,13 +97,13 @@ python -m internal_console.manage accounts
 | 视频号 | `sau tencent` | `--thumbnail-portrait`（3:4） | 可选短标题、原创分类、草稿模式 | 支持 |
 | 快手 | `sau kuaishou` | `--thumbnail` | 标题建议 ≤30 字 | 支持 |
 | 小红书 | `sau xiaohongshu` | `--thumbnail` | 标题建议 ≤20 字 | 支持 |
-| B站 | `sau bilibili` | `--thumbnail`（建议 16:10） | **必填 `--tid` 分区**；标题 ≤80 字 | **不支持，需终端** |
+| B站 | `sau bilibili` | `--thumbnail`（建议 16:10） | **必填 `--tid` 分区**；标题 ≤80 字 | 支持 |
 
 > 注意：**视频号对应 `sau tencent`**，不是 `sau wechat`（后者是微信公众号图文）。
 
 **第 2 步**：在网页「账号」页点 **「扫码登录」**，二维码会直接显示在弹层里，
 用对应平台的手机 App 扫码即可，**不需要在服务器上敲任何命令**。
-抖音、视频号、快手、小红书都走这条路。
+五个平台都走这条路。
 
 默认**带窗口**（headed）：扫码后手机上点确认，页面需要真实跳转才会写入登录态，
 无头模式下抖音经常"扫了但状态没保存"。窗口只是用来完成跳转，登录成功后会自动关闭。
@@ -111,28 +111,10 @@ python -m internal_console.manage accounts
 如果长时间拿不到二维码（页面改版导致定位失败），弹层会提示重试；
 实在不行就在这台机器的桌面上手动操作窗口里的登录流程。
 
-**B站是唯一例外**：它走 biliup 交互式登录，终端里直接打印二维码，拿不到网页能用的二维码图片。
-所以账号页对 B站显示的是 **「如何登录」**，点开是需要在**本机终端**执行的一次性命令。
+**B站也支持网页扫码登录**：工作台直接调用 B站 TV 端扫码接口（与 biliup 内部同一套），
+二维码在弹层里显示，用 B站 App 扫码确认后自动落盘成 biliup 账号文件，无需终端。
 
-注意 `sau` 只装在项目的 `.venv` 里，**没有加到系统 PATH**，所以在任意目录直接敲 `sau` 会报
-「无法将"sau"项识别为 cmdlet」。用下面这种带路径的写法（PowerShell 里运行当前目录的程序要加 `.\`）：
-
-```powershell
-cd C:\social-auto-upload
-.\.venv\Scripts\sau.exe bilibili login --account company_bili
-```
-
-或者不切目录，直接全路径调用：
-
-```powershell
-& "C:\social-auto-upload\.venv\Scripts\sau.exe" bilibili login --account company_bili
-```
-
-终端二维码显示不完整时，仓库根目录会生成 `qrcode.png`，直接打开这张图扫码。
-成功后终端会打印 `Bilibili login flow completed: ...\cookies\bilibili_company_bili.json`，
-回网页刷新即可看到状态变绿。
-
-第一次执行这条命令会先下载 biliup 主程序（约 48MB），网络相关报错见「运维 → B站首次登录时下载 biliup 失败」。
+第一次发布会用到 biliup 主程序（约 48MB），会自动下载；网络相关报错见「运维 → B站首次登录时下载 biliup 失败」。
 
 其他平台需要命令行时仍然可用（适合排查问题）：
 
@@ -166,7 +148,7 @@ cd C:\social-auto-upload
 | 已登录·待校验 | 有登录文件，但没在线校验过 | 可先发；后台会定期自动在线校验 |
 | 待确认 | 有 cookie 但没匹配到关键项（平台可能改名） | 不阻断提交；后台自动在线校验会确认 |
 | 可能已过期 | 登录文件超过 7 天没更新 | 建议先校验再发 |
-| 已失效 | 上次校验明确失败 | 重新扫码（B站去终端执行命令） |
+| 已失效 | 上次校验明确失败 | 重新扫码 |
 | 未登录 / 登录态不完整 | 没有文件，或文件无法解析 | 提交会被**当场拦下**，提示去哪登录 |
 
 页面上的提示位置：

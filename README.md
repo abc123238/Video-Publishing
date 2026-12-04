@@ -1,12 +1,12 @@
-# social-auto-upload
+# Video-Publishing
 
 > **本项目 fork 自 [dreammis/social-auto-upload](https://github.com/dreammis/social-auto-upload)。**
 > 在其基础上新增了 `internal_console/` 内部发布工作台，以及抖音 CSP 上传修复、超时杀整棵进程树、
 > 瞬时故障自动重试一次、发布前统一转码为浏览器可解码的 H.264 等改进。原项目遵循其 `LICENSE`，本仓库一并沿用。
 
 ![Python](https://img.shields.io/badge/Python-3.10--3.12-3776AB?logo=python&logoColor=white)
-![License](https://img.shields.io/github/license/dreammis/social-auto-upload)
-![Release](https://img.shields.io/github/v/release/dreammis/social-auto-upload?display_name=tag)
+![License](https://img.shields.io/github/license/abc123238/Video-Publishing)
+![Release](https://img.shields.io/github/v/release/abc123238/Video-Publishing?display_name=tag)
 [![Agent Skills](https://img.shields.io/badge/Agent%20Skills-19-0D9488?logo=github)](./docs/skill-distribution.md)
 [![skills.sh](https://img.shields.io/badge/skills.sh-Agent%20Skills-4B32C3?logo=github)](https://www.skills.sh/dreammis/social-auto-upload/douyin-upload)
 

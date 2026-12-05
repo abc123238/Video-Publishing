@@ -13,6 +13,7 @@ import subprocess
 import sys
 import threading
 import time
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from . import account_state, db, media
@@ -58,6 +59,16 @@ SMS_MARKERS = ("等待验证码输入", "检测到短信验证码弹窗")
 # 上传阶段的空转检测：这句会每 2 秒刷一次，直到页面出现「重新上传」
 UPLOAD_SPIN_MARKER = "正在努力上传视频"
 UPLOAD_DONE_MARKERS = ("视频已经传完啦", "视频发布成功", "cookie 更新完毕")
+
+# 风控/违规信号：子进程输出里一旦出现这些字样，说明平台已经在警告，
+# 必须立即杀掉进程，不能让它继续点——继续只会加重处罚（限流甚至封号）。
+RISK_MARKERS = (
+    "操作过于频繁", "请求过于频繁", "发布过于频繁", "请稍后再试", "稍后再试",
+    "账号异常", "账号已被", "内容违规", "涉嫌违规", "违反社区", "已被限制",
+    "限制发布", "禁止发布", "封禁", "禁言", "风控",
+    "too many requests", "rate limit",
+)
+_RISK_LOWER = tuple(m.lower() for m in RISK_MARKERS)
 
 # 发布、登录、登录态检查都会启动浏览器。同一平台的登录态是共享的 cookie，
 # 并发会互相踩踏，所以按「平台」加锁：同平台串行，不同平台可以并行发布。
@@ -141,6 +152,18 @@ def recover_stale() -> None:
 
 def _claim_next():
     """取出下一条待执行目标，并立即占位。"""
+    # 全局停发开关：置 1 后完全不领新任务，用于出事时立即止损
+    if db.get_setting("publish_paused") == "1":
+        return None
+
+    # 账号冷却：同一平台+账号上一次尝试结束后 N 分钟内不再开始新的，防止失败后
+    # 被反复重试、对同一个号连续猛发（这是触发平台风控的主要原因之一）。
+    try:
+        cooldown_min = int(db.get_setting("account_cooldown_minutes") or 15)
+    except (TypeError, ValueError):
+        cooldown_min = 15
+    cutoff = (datetime.now() - timedelta(minutes=max(0, cooldown_min))).strftime("%Y-%m-%d %H:%M:%S")
+
     # 同一平台同时只放一个在跑（登录态是共享 cookie），不同平台可并行，
     # 所以排除已有 running 目标的平台，天然把并发限制在「每平台 1 个」。
     row = db.one(
@@ -148,7 +171,14 @@ def _claim_next():
         " FROM targets tg JOIN tasks tk ON tk.id = tg.task_id"
         " WHERE tg.status = 'pending' AND tk.status IN ('queued', 'approved', 'running')"
         "   AND tg.platform NOT IN (SELECT platform FROM targets WHERE status = 'running')"
-        " ORDER BY tg.id LIMIT 1"
+        # 账号被停用（enabled=0）或已删除的，一律不领取，避免向被封/限流账号继续发布。
+        "   AND EXISTS (SELECT 1 FROM accounts a"
+        "       WHERE a.platform = tg.platform AND a.alias = tg.account AND a.enabled = 1)"
+        "   AND NOT EXISTS (SELECT 1 FROM targets t2"
+        "       WHERE t2.platform = tg.platform AND t2.account = tg.account"
+        "         AND t2.finished_at IS NOT NULL AND t2.finished_at > ?)"
+        " ORDER BY tg.id LIMIT 1",
+        (cutoff,),
     )
     if not row:
         return None
@@ -191,7 +221,7 @@ _NON_TRANSIENT_MARKERS = (
 
 def _is_transient_failure(result: dict) -> bool:
     """判断这次失败是否值得自动重试一次。"""
-    if result["timeout"] or result["sms"] or result["upload"]:
+    if result["timeout"] or result["sms"] or result["upload"] or result.get("risk"):
         return False
     text = ((result.get("output") or "") + "\n" + (result.get("error") or "")).lower()
     if any(m in text for m in _NON_TRANSIENT_MARKERS):
@@ -233,6 +263,7 @@ def _execute_once(argv, log_path: Path, vcode: Path, target_id: int,
     chunks: list[str] = []
     sms_seen = {"ts": 0.0}                     # 首次检测到等验证码的时间点
     upload_seen = {"ts": 0.0}                  # 进入上传阶段的时间点
+    risk_seen = {"ts": 0.0, "line": ""}        # 首次检测到风控/违规信号
 
     def reader(pipe):
         """把子进程输出同时写日志文件，并定期回写数据库，做到过程可观测。"""
@@ -255,6 +286,13 @@ def _execute_once(argv, log_path: Path, vcode: Path, target_id: int,
                     upload_seen["ts"] = time.time()
                 elif any(m in line for m in UPLOAD_DONE_MARKERS):
                     upload_seen["ts"] = 0.0
+
+                if not risk_seen["ts"]:
+                    low = line.lower()
+                    hit = next((m for m in _RISK_LOWER if m in low), None)
+                    if hit:
+                        risk_seen["ts"] = time.time()
+                        risk_seen["line"] = line.strip()
 
                 now = time.time()
                 if now - last_flush > 2:
@@ -291,12 +329,17 @@ def _execute_once(argv, log_path: Path, vcode: Path, target_id: int,
 
     thread = threading.Thread(target=reader, args=(proc.stdout,), daemon=True)
     thread.start()
-    timeout_hit = sms_hit = upload_hit = False
+    timeout_hit = sms_hit = upload_hit = risk_hit = False
     deadline = time.time() + TASK_TIMEOUT
     while proc.poll() is None:
         now = time.time()
         if now > deadline:
             timeout_hit = True
+            _kill_tree(proc)
+            break
+        if risk_seen["ts"]:
+            # 平台已在提示风控/违规，立刻停，别让它继续点
+            risk_hit = True
             _kill_tree(proc)
             break
         if vcode.exists():
@@ -313,9 +356,11 @@ def _execute_once(argv, log_path: Path, vcode: Path, target_id: int,
     thread.join(timeout=10)
 
     output = "".join(chunks).strip()
-    ok = (not timeout_hit) and (not sms_hit) and (not upload_hit) and proc.returncode == 0
+    ok = (not timeout_hit) and (not sms_hit) and (not upload_hit) and (not risk_hit) \
+        and proc.returncode == 0
     return {"ok": ok, "output": output, "returncode": proc.returncode,
-            "timeout": timeout_hit, "sms": sms_hit, "upload": upload_hit, "error": ""}
+            "timeout": timeout_hit, "sms": sms_hit, "upload": upload_hit,
+            "risk": risk_hit, "risk_line": risk_seen["line"], "error": ""}
 
 
 def _run_target(row) -> None:
@@ -381,7 +426,12 @@ def _run_target(row) -> None:
     output = final["output"]
     ok = final["ok"]
     error = final["error"]
-    if final["upload"]:
+    if final.get("risk"):
+        error = (
+            "检测到平台风控/违规提示，已立即停止，避免加重处罚（限流或封号）："
+            f"{(final.get('risk_line') or '').strip()[:200]} 日志：{log_path}"
+        )
+    elif final["upload"]:
         error = (
             f"上传阶段超过 {upload_wait // 60} 分钟没有完成，脚本被中断。"
             "常见原因是页面被弹回首页/上传页刷新，而脚本仍在等「重新上传」标志。"

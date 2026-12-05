@@ -797,11 +797,15 @@ async function saveSettings() {
   const upwait = parseInt(document.getElementById("set-upload-wait").value, 10) || 300;
   const autoc = document.getElementById("set-autocheck").checked;
   const autoh = parseInt(document.getElementById("set-autocheck-hours").value, 10) || 24;
+  const paused = document.getElementById("set-paused").checked;
+  const cooldown = parseInt(document.getElementById("set-cooldown").value, 10);
   try {
     META.settings = await api("/api/settings", {method:"POST",
       headers:{"Content-Type":"application/json"},
       body: JSON.stringify({headed, sms_wait_seconds: wait, upload_wait_seconds: upwait,
-        auto_check_enabled: autoc, auto_check_hours: autoh})});
+        auto_check_enabled: autoc, auto_check_hours: autoh,
+        publish_paused: paused,
+        account_cooldown_minutes: Number.isFinite(cooldown) ? cooldown : 15})});
     toast("设置已保存");
   } catch (e) { toast(e.message, true); }
 }
@@ -923,6 +927,12 @@ async function renderAccounts() {
     </div>` : ""}
     ${META.permissions.manage ? `<div class="card">
       <h3>发布设置</h3>
+      <div class="field" style="border:1px solid #d33;border-radius:8px;padding:10px;margin-bottom:12px">
+        <label style="display:flex;gap:8px;align-items:center;color:#d33;font-size:14px;font-weight:600">
+          <input type="checkbox" id="set-paused" ${META.settings.publish_paused ? "checked" : ""}
+            style="width:auto;margin:0"> 全局停发（勾选后不再领取任何待发布任务）</label>
+        <div class="sub">怀疑账号被限流/风控时，先勾上这个，所有排队任务立即暂停，保存生效。</div>
+      </div>
       <div class="sub">抖音、快手首次发布或触发风控时会要求短信验证码。开启窗口后，浏览器会显示出来，
         既能在页面填验证码，也能直接在窗口里人工完成验证。</div>
       <div class="field"><label style="display:flex;gap:8px;align-items:center;color:inherit;font-size:14px">
@@ -932,6 +942,8 @@ async function renderAccounts() {
         <input id="set-wait" type="number" min="30" max="1800" value="${META.settings.sms_wait_seconds}"></div>
       <div class="field" style="max-width:260px"><label>上传阶段最长秒数（超过则中断）</label>
         <input id="set-upload-wait" type="number" min="60" max="1800" value="${META.settings.upload_wait_seconds}"></div>
+      <div class="field" style="max-width:260px"><label>同一账号两次发布最短间隔（分钟，0 表示不限制）</label>
+        <input id="set-cooldown" type="number" min="0" max="1440" value="${META.settings.account_cooldown_minutes}"></div>
       <div class="sub" style="margin-top:14px">后台每隔一段时间自动用无头浏览器校验一次登录态，
         5 个平台轮流跑、不弹窗，有发布任务时自动让路。发现失效会在账号页标红并记入审计日志。</div>
       <div class="field"><label style="display:flex;gap:8px;align-items:center;color:inherit;font-size:14px">

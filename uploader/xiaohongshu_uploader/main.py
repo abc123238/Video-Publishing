@@ -29,6 +29,18 @@ XHS_LOGIN_SWITCH_SELECTOR = "img.css-wemwzq"
 XIAOHONGSHU_PUBLISH_STRATEGY_IMMEDIATE = "immediate"
 XIAOHONGSHU_PUBLISH_STRATEGY_SCHEDULED = "scheduled"
 
+# 发布按钮最多点几次就停、每次间隔多久。以前是 while True 每 0.5 秒狂点，
+# 一直到外层 30 分钟超时才停，对平台来说就是"机器人刷发布"，极易触发风控/限流。
+XHS_PUBLISH_MAX_ATTEMPTS = 3
+XHS_PUBLISH_RETRY_SECONDS = 3
+# 点了发布却没跳成功页时，页面若出现这些文案，基本就是被风控/违规拦截了，
+# 必须立刻停手，继续点只会加重处罚。
+XHS_PUBLISH_BLOCK_KEYWORDS = (
+    "违规", "违反", "不适宜", "账号异常", "操作过于频繁", "请求过于频繁",
+    "请稍后再试", "稍后再试", "已被限制", "限制发布", "禁止发布",
+    "封禁", "禁言", "风控",
+)
+
 # 有头浏览器窗口被遮挡/最小化/桌面会话不活跃时，Chromium 会节流后台标签，导致发布页
 # 加载缓慢或卡住。显式关掉后台节流，保证有头发布稳定。
 _THROTTLE_ARGS = [
@@ -635,6 +647,23 @@ class XiaoHongShuVideo(XiaoHongShuBaseUploader):
             except Exception:
                 pass
 
+    async def _publish_blocked_reason(self, page: Page) -> str | None:
+        """点了发布没跳转时，读页面文案判断是否被风控/违规拦截。
+
+        命中关键词就返回那段文字，调用方据此立即停止，绝不再狂点。读不到页面
+        就返回 None（按"只是没成功"处理，继续有限次重试）。
+        """
+        try:
+            text = await page.inner_text("body")
+        except Exception:
+            return None
+        for kw in XHS_PUBLISH_BLOCK_KEYWORDS:
+            idx = text.find(kw)
+            if idx != -1:
+                snippet = text[max(0, idx - 20): idx + 30].replace("\n", " ").strip()
+                return snippet or kw
+        return None
+
     async def upload_video_content(self, page: Page) -> None:
         xiaohongshu_logger.info(_msg("🏃", f"小人开始搬运视频: {self.title}.mp4"))
         xiaohongshu_logger.info(_msg("🧭", "小人正在赶往视频发布页"))
@@ -695,7 +724,8 @@ class XiaoHongShuVideo(XiaoHongShuBaseUploader):
         if self.publish_strategy == XIAOHONGSHU_PUBLISH_STRATEGY_SCHEDULED and self.publish_date != 0:
             await self.set_schedule_time_xiaohongshu(page, self.publish_date)
 
-        while True:
+        last_error: Exception | None = None
+        for attempt in range(1, XHS_PUBLISH_MAX_ATTEMPTS + 1):
             try:
                 if self.publish_strategy == XIAOHONGSHU_PUBLISH_STRATEGY_SCHEDULED:
                     await page.locator('button:has-text("定时发布")').click()
@@ -703,15 +733,28 @@ class XiaoHongShuVideo(XiaoHongShuBaseUploader):
                     await page.locator('button:has-text("发布")').click()
                 await page.wait_for_url(
                     XHS_PUBLISH_SUCCESS_URL_PATTERN,
-                    timeout=3000
+                    timeout=5000
                 )
                 xiaohongshu_logger.success(_msg("🥳", "视频发布成功，小人开心收工"))
-                break
-            except Exception:
-                xiaohongshu_logger.info(_msg("🏃", "小人正在冲刺发布视频"))
+                return
+            except Exception as exc:
+                last_error = exc
+                # 先看是不是被风控/违规拦了：命中就立刻停，绝不继续点
+                blocked = await self._publish_blocked_reason(page)
+                if blocked:
+                    if self.debug:
+                        await page.screenshot(full_page=True)
+                    raise RuntimeError(
+                        f"小红书发布疑似被拦截（风控/违规），已立即停止，不再重试：{blocked}"
+                    ) from exc
+                xiaohongshu_logger.info(_msg(
+                    "🏃", f"小人正在冲刺发布视频（{attempt}/{XHS_PUBLISH_MAX_ATTEMPTS}）"))
                 if self.debug:
                     await page.screenshot(full_page=True)
-                await asyncio.sleep(0.5)
+                await asyncio.sleep(XHS_PUBLISH_RETRY_SECONDS)
+        raise RuntimeError(
+            f"小红书发布连续 {XHS_PUBLISH_MAX_ATTEMPTS} 次未跳成功页，已停止重试：{last_error}"
+        )
 
     async def upload(self, playwright: Playwright) -> None:
         xiaohongshu_logger.info(_msg("🧍", "小人先检查 cookie、视频文件、封面和发布时间"))

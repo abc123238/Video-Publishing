@@ -869,6 +869,9 @@ class KSVideo(KSBaseUploader):
             last_publish_error = None
             for attempt in range(1, KUAISHOU_PUBLISH_ATTEMPTS + 1):
                 try:
+                    # 发布前再关一次 Joyride 引导遮罩：它会在填写/上传后重新弹出，
+                    # 用 react-joyride__overlay 拦截 pointer 事件，导致「发布」点不到。
+                    await self.close_guide_overlay(page)
                     confirmed = await _click_visible_publish_confirm(page)
                     if not confirmed:
                         publish_button = page.get_by_text("发布", exact=True)

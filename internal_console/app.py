@@ -648,12 +648,26 @@ def retry(task_id: int, user=Depends(user_dep)):
         raise HTTPException(status_code=404, detail="任务不存在")
     if task["status"] not in ("failed", "partial", "done"):
         raise HTTPException(status_code=400, detail="只有失败或已完成的任务可以重试")
+    # 账号已被删除或停用的失败项不再重排回 pending：否则会变成「永远等不到的待发」——
+    # 领取时会校验账号存在且启用，它发不出去，却让任务永远卡在 running。改为直接失败并写明原因。
+    db.execute(
+        "UPDATE targets SET status='failed', error=?"
+        " WHERE task_id=? AND status='failed'"
+        "   AND NOT EXISTS (SELECT 1 FROM accounts a"
+        "       WHERE a.platform=targets.platform AND a.alias=targets.account AND a.enabled=1)",
+        ("账号已删除或停用，已跳过重试；请先在账号页重新添加/启用该平台账号。", task_id),
+    )
     db.execute(
         "UPDATE targets SET status='pending', error='', output='', finished_at=NULL"
-        " WHERE task_id=? AND status='failed'",
+        " WHERE task_id=? AND status='failed'"
+        "   AND EXISTS (SELECT 1 FROM accounts a"
+        "       WHERE a.platform=targets.platform AND a.alias=targets.account AND a.enabled=1)",
         (task_id,),
     )
     db.execute("UPDATE tasks SET status='queued' WHERE id=?", (task_id,))
+    # 若重排后没有任何待发目标（全被跳过或本就已成功），立即结算任务状态，
+    # 避免任务停在 running/queued 等一个永远不会来的发布。
+    publisher._refresh_task(task_id)
     db.audit(user["username"], "重试任务", f"任务#{task_id}")
     return {"ok": True}
 
@@ -711,6 +725,8 @@ def get_settings(user=Depends(user_dep)):
         "auto_check_enabled": db.get_setting("auto_check_enabled") != "0",
         "auto_check_hours": int(db.get_setting("auto_check_hours") or 24),
         "auto_check_last_run": _fmt_epoch(db.get_setting("auto_check_last_run")),
+        "publish_paused": db.get_setting("publish_paused") == "1",
+        "account_cooldown_minutes": int(db.get_setting("account_cooldown_minutes") or 15),
     }
 
 
@@ -734,6 +750,14 @@ def update_settings(payload: dict, user=Depends(user_dep)):
         except (TypeError, ValueError):
             raise HTTPException(status_code=400, detail="自动检查间隔必须是整数小时")
         db.set_setting("auto_check_hours", str(max(1, min(168, hours))))
+    if "publish_paused" in payload:
+        db.set_setting("publish_paused", "1" if payload["publish_paused"] else "0")
+    if "account_cooldown_minutes" in payload:
+        try:
+            mins = int(payload["account_cooldown_minutes"])
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=400, detail="账号冷却分钟数必须是整数")
+        db.set_setting("account_cooldown_minutes", str(max(0, min(1440, mins))))
     db.audit(user["username"], "修改设置", "发布设置", json.dumps(payload, ensure_ascii=False)[:200])
     return get_settings(user)
 

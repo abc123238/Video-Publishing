@@ -168,6 +168,21 @@
          box-shadow:0 20px 50px -18px rgba(16,24,40,.6);pointer-events:none}
   .toast.on{opacity:1;transform:none}
   .toast.err{background:linear-gradient(180deg,#c23535,#a82424)}
+
+  /* ---------- 全局提醒横幅（需要验证码 / 扫码时置顶提示） ---------- */
+  #attention-bar{position:sticky;top:64px;z-index:19;display:none;
+    background:linear-gradient(180deg,#fff7e6,#fff1d6);
+    border-bottom:1px solid #f3e0c2;box-shadow:0 10px 24px -20px rgba(122,90,20,.55)}
+  #attention-bar.on{display:block}
+  #attention-bar .inner{max-width:1080px;margin:0 auto;padding:9px 24px;display:flex;
+    align-items:center;gap:10px;font-size:13px;color:#7a5200;flex-wrap:wrap}
+  #attention-bar .at-title{font-weight:700;color:#8a5b00}
+  #attention-bar .at-item{display:inline-flex;align-items:center;gap:8px;
+    background:rgba(255,255,255,.72);border:1px solid #f1dcae;border-radius:999px;
+    padding:3px 4px 3px 12px;max-width:100%}
+  #attention-bar .at-item button{padding:3px 10px;font-size:12px;border-radius:999px}
+  #attention-bar .at-close{margin-left:auto;background:none;border:none;color:#9a7a3a;
+    font-size:17px;line-height:1;cursor:pointer;padding:2px 7px;box-shadow:none}
   .hint{font-size:12px;color:var(--muted);margin-top:6px;line-height:1.7}
   .row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
   details summary{cursor:pointer;color:var(--accent);font-size:13px;font-weight:600;
@@ -281,6 +296,7 @@
       <button onclick="doLogout()">退出</button>
     </div>
   </header>
+  <div id="attention-bar"></div>
   <main>
     <section id="view-submit"></section>
     <section id="view-tasks" style="display:none"></section>
@@ -312,10 +328,10 @@ const TASK_STATUS = {
 const TARGET_STATUS = {pending:["排队中",""], running:["发布中","run"],
   success:["成功","ok"], failed:["失败","err"]};
 
-/* 登录态：服务端 account_state 已按 cookie 文件 + 上次校验算出结论，
+/* 登录态：服务端 account_state 按本地 cookie 文件算出结论，
    前端只负责上色。状态顺序就是"需要处理的紧迫度"。 */
-const LOGIN_TONE = {ok:"ok", unverified:"", stale:"warn", unknown:"warn",
-                    invalid:"err", broken:"err", missing:"warn"};
+const LOGIN_TONE = {ok:"ok", stale:"warn", unknown:"warn",
+                    broken:"err", missing:"warn"};
 const LOGIN_BLOCKED = ["missing", "broken"];
 
 let ME = null, META = null, CURRENT = "submit", ACCOUNTS = [], LOGIN_POLL = null, SMS_CODE = "";
@@ -323,6 +339,9 @@ let ME = null, META = null, CURRENT = "submit", ACCOUNTS = [], LOGIN_POLL = null
 let SUBMIT_BUILT = false, SUBMIT_DIRTY = true;
 // 当前是否正在看某条发布记录详情；详情打开时不再刷新列表，避免把详情顶掉
 let OPEN_TASK_ID = null;
+// 全局提醒：轮询 /api/attention，出现新提醒时横幅 + 提示音
+let ATTENTION_TIMER = null, ATTENTION_BASELINE = false, ATTENTION_LAST_KEYS = new Set(),
+    ATTENTION_MUTED = new Set(), AUDIO_CTX = null, LAST_BEEP = 0, OPEN_LOGIN_ACCOUNT = null;
 
 /* ---------- 基础工具 ---------- */
 async function api(path, opts = {}) {
@@ -431,6 +450,9 @@ async function boot() {
   document.getElementById("app").style.display = "block";
   document.getElementById("who-name").textContent =
     ME.solo ? "本机模式" : `${ME.display_name}（${ME.role_label}）`;
+  // 个人单机版没有登录，「退出」按钮点了只是刷新页面，直接藏掉免得困惑。
+  const logoutBtn = document.querySelector(".who button");
+  if (logoutBtn) logoutBtn.style.display = ME.solo ? "none" : "";
   document.getElementById("nav-audit").style.display =
     ME.role === "admin" ? "" : "none";
   document.querySelectorAll("nav a").forEach(a => {
@@ -438,6 +460,7 @@ async function boot() {
   });
   updateAccountBadge();
   switchView("submit");
+  initAttention();
 }
 function switchView(v) {
   CURRENT = v;
@@ -454,14 +477,16 @@ function switchView(v) {
       SUBMIT_BUILT = true;
       SUBMIT_DIRTY = false;
     }
+    return Promise.resolve();
   } else if (v === "tasks") {
     OPEN_TASK_ID = null;
-    renderTasks();
+    return renderTasks();
   } else if (v === "accounts") {
-    renderAccounts();
+    return renderAccounts();
   } else if (v === "audit") {
-    renderAudit();
+    return renderAudit();
   }
+  return Promise.resolve();
 }
 
 /* ---------- 视图：提交 ---------- */
@@ -593,10 +618,10 @@ function updateAccountHint(p) {
   if (infos.length === 1) {
     text = worst.hint;
   } else {
-    const ready = infos.filter(x => ["ok", "unverified"].includes(x.login.state)).length;
+    const ready = infos.filter(x => ["ok"].includes(x.login.state)).length;
     text = `已选 ${infos.length} 个账号，${ready} 个就绪。`;
     if (tone !== "ok") {
-      const bad = infos.filter(x => !["ok", "unverified"].includes(x.login.state))
+      const bad = infos.filter(x => !["ok"].includes(x.login.state))
         .map(x => `${(acctOf(p, x.al) || {}).display_name || x.al}（${x.login.state_label}）`);
       text += `需处理：${bad.join("、")}。`;
     }
@@ -675,7 +700,7 @@ async function renderTasks() {
   box.innerHTML = `<div class="card">
     <h3>发布记录</h3>
     <div class="sub">「已完成」表示 CLI 返回成功，仍建议到平台后台核对一次，确认没有重复或遗漏。</div>
-    <table><thead><tr><th>编号</th><th>任务</th><th>平台</th><th>状态</th><th>提交人</th><th>时间</th><th></th></tr></thead>
+    <table><thead><tr><th>编号</th><th>任务</th><th>平台</th><th>状态</th><th>时间</th><th></th></tr></thead>
     <tbody>${tasks.map(t => {
       const [label, cls] = TASK_STATUS[t.status] || [t.status, ""];
       return `<tr>
@@ -683,9 +708,10 @@ async function renderTasks() {
         <td>${esc(t.title)}</td>
         <td>${t.success_count}/${t.target_count} 成功</td>
         <td><span class="tag ${cls}">${label}</span></td>
-        <td>${esc(t.created_by)}</td>
         <td>${esc(t.created_at)}</td>
-        <td><button onclick="openTask(${t.id})">详情</button></td></tr>`;
+        <td><button onclick="openTask(${t.id})">详情</button>
+          ${META.permissions.operate && ["queued", "approved", "running"].includes(t.status)
+            ? `<button onclick="cancelTask(${t.id})">取消发布</button>` : ""}</td></tr>`;
     }).join("")}</tbody></table></div>`;
 }
 
@@ -724,10 +750,11 @@ async function openTask(id) {
   const [label, cls] = TASK_STATUS[t.status] || [t.status, ""];
   const running = t.targets.find(g => g.status === "running");
   const waiting = !!(running && running.needs_code === 1);
+  const hasActive = t.targets.some(g => ["pending", "running"].includes(g.status));
   document.getElementById("view-tasks").innerHTML = `
     <div class="card"><h3>任务 #${t.id} ${esc(t.title)}
       <span class="tag ${cls}" style="margin-left:6px">${label}</span></h3>
-      <div class="sub">提交人 ${esc(t.created_by)}，${esc(t.created_at)}
+      <div class="sub">${esc(t.created_at)}
         ${t.note ? `；备注：${esc(t.note)}` : ""}</div>
       ${running ? `<div class="alertbox">
         <b>${waiting ? "需要短信验证码，请立即填写" : "短信验证码（备用）"}</b>
@@ -745,6 +772,8 @@ async function openTask(id) {
       <div class="row" style="margin-top:12px">
         ${META.permissions.operate && ["failed","partial"].includes(t.status)
           ? `<button class="primary" onclick="retryTask(${t.id})">重试失败项</button>` : ""}
+        ${META.permissions.operate && hasActive
+          ? `<button onclick="cancelTask(${t.id})">取消发布</button>` : ""}
         <button onclick="switchView('tasks')">返回列表</button>
       </div></div>`;
 
@@ -770,6 +799,15 @@ async function retryTask(id) {
   catch (e) { toast(e.message, true); }
 }
 
+async function cancelTask(id) {
+  if (!confirm(`确定取消任务 #${id} 的发布？\n排队的将不再发出，正在执行的会立即中断。`)) return;
+  try {
+    const r = await api(`/api/tasks/${id}/cancel`, {method:"POST"});
+    toast(`已取消：排队 ${r.cancelled_pending ?? 0} 项，中断执行中 ${r.cancelling_running ?? 0} 项`);
+    switchView("tasks");
+  } catch (e) { toast(e.message, true); }
+}
+
 /* 短信验证码：交给还在运行的上传进程 */
 async function submitCode(taskId) {
   const el = document.getElementById("sms-code");
@@ -790,21 +828,16 @@ async function submitCode(taskId) {
   }
 }
 
-/* 发布设置：有头模式 + 等待验证码时长 */
+/* 发布设置：后台静默 / 可见窗口 + 等待验证码时长 */
 async function saveSettings() {
-  const headed = document.getElementById("set-headed").checked;
+  const background_mode = document.getElementById("set-bg").checked;
   const wait = parseInt(document.getElementById("set-wait").value, 10) || 240;
   const upwait = parseInt(document.getElementById("set-upload-wait").value, 10) || 300;
-  const autoc = document.getElementById("set-autocheck").checked;
-  const autoh = parseInt(document.getElementById("set-autocheck-hours").value, 10) || 24;
-  const paused = document.getElementById("set-paused").checked;
   const cooldown = parseInt(document.getElementById("set-cooldown").value, 10);
   try {
     META.settings = await api("/api/settings", {method:"POST",
       headers:{"Content-Type":"application/json"},
-      body: JSON.stringify({headed, sms_wait_seconds: wait, upload_wait_seconds: upwait,
-        auto_check_enabled: autoc, auto_check_hours: autoh,
-        publish_paused: paused,
+      body: JSON.stringify({background_mode, sms_wait_seconds: wait, upload_wait_seconds: upwait,
         account_cooldown_minutes: Number.isFinite(cooldown) ? cooldown : 15})});
     toast("设置已保存");
   } catch (e) { toast(e.message, true); }
@@ -822,22 +855,17 @@ function acctRow(a, canLogin) {
   const btns = [];
   if (canLogin) {
     btns.push(`<button class="${lg.state === "ok" ? "" : "primary"}"
-      onclick="openLoginModal(${a.id}, true)">扫码登录</button>`);
-  }
-  if (canLogin) {
-    // 识别默认只读本地文件；这个按钮才真的到平台在线确认一次
-    btns.push(`<button onclick="checkAcct(${a.id}, this)">在线校验</button>`);
+      onclick="openLoginModal(${a.id})">扫码登录</button>`);
   }
   if (META.permissions.manage) {
+    btns.push(`<button onclick="renameAcct(${a.id})">重命名</button>`);
     btns.push(`<button onclick="deleteAcct(${a.id})">删除</button>`);
   }
   const meta = [];
   if (lg.cookie_updated_at) meta.push(`登录文件 ${esc(lg.cookie_updated_at)} 更新`);
-  if (lg.last_check_at && lg.cookie_exists) meta.push(`上次在线校验 ${esc(lg.last_check_at)}`);
   if (!lg.cookie_exists) meta.push("本机没有该账号的登录文件");
   return `<tr>
-    <td>${esc(a.display_name || ("账号#" + a.id))}
-      ${a.owner ? `<div class="hint">${esc(a.owner)}</div>` : ""}</td>
+    <td>${esc(a.display_name || ("账号#" + a.id))}</td>
     <td>${loginTag(lg)}
       <div class="hint" style="margin-top:5px">${esc(lg.hint || "")}</div>
       ${meta.length ? `<div class="hint">${meta.join("　·　")}</div>` : ""}</td>
@@ -851,12 +879,12 @@ async function renderAccounts() {
   updateAccountBadge(accounts);
   const canLogin = META.permissions.operate;
   const order = Object.keys(PLATFORM_LABEL);
-  const problems = accounts.filter(a => a.login && !["ok", "unverified"].includes(a.login.state));
+  const problems = accounts.filter(a => a.login && !["ok"].includes(a.login.state));
 
   const chips = order.map(p => {
     const list = accounts.filter(a => a.platform === p);
-    const ready = list.filter(a => ["ok", "unverified"].includes(a.login.state)).length;
-    const bad = list.filter(a => !["ok", "unverified"].includes(a.login.state));
+    const ready = list.filter(a => ["ok"].includes(a.login.state)).length;
+    const bad = list.filter(a => !["ok"].includes(a.login.state));
     const tone = !list.length ? "" : !bad.length ? "ok"
       : bad.some(a => ["invalid", "broken"].includes(a.login.state)) ? "err" : "warn";
     const sub = !list.length ? "添加后即可识别"
@@ -877,11 +905,11 @@ async function renderAccounts() {
       <div class="hint" style="margin-top:4px">到下面对应平台卡片点「扫码登录」，处理完回来会自动重新识别。</div>
     </div>`
     : accounts.length ? `<div class="statehint on ok">已识别的账号登录态都正常，可以直接提交发布任务。</div>`
-    : `<div class="statehint on warn">还没有任何账号。请先在下方「添加账号」里加一个，再用手机扫码登录。</div>`;
+    : `<div class="statehint on warn">还没有任何账号。请在各平台卡片右上角点「＋ 添加账号」加一个，再用手机扫码登录。</div>`;
 
   const groups = order.map(p => {
     const list = accounts.filter(a => a.platform === p);
-    const ready = list.filter(a => ["ok", "unverified"].includes(a.login.state)).length;
+    const ready = list.filter(a => ["ok"].includes(a.login.state)).length;
     const badge = !list.length ? `<span class="tag">暂无账号</span>`
       : ready === list.length ? `<span class="tag ok">${ready}/${list.length} 可用</span>`
       : `<span class="tag warn">${ready}/${list.length} 可用</span>`;
@@ -890,12 +918,10 @@ async function renderAccounts() {
            <th>登录态（自动识别）</th><th style="width:28%">操作</th></tr></thead>
            <tbody>${list.map(a => acctRow(a, canLogin)).join("")}</tbody></table>`
       : `<div class="empty" style="padding-bottom:14px">还没有${PLATFORM_LABEL[p]}账号${
-          META.permissions.manage ? "，添加后这里会自动识别登录态" : "，请联系管理员添加"}</div>
-         ${META.permissions.manage
-           ? `<div style="text-align:center"><button onclick="jumpAdd('${p}')">添加${PLATFORM_LABEL[p]}账号</button></div>`
-           : ""}`;
+          META.permissions.manage ? "，点右上角「＋ 添加账号」即可" : "，请联系管理员添加"}</div>`;
     return `<div class="card p-${p}" id="acct-plat-${p}">
-      <h3><span class="pdot">${PLATFORM_LABEL[p][0]}</span>${PLATFORM_LABEL[p]} ${badge}</h3>
+      <h3><span class="pdot">${PLATFORM_LABEL[p][0]}</span>${PLATFORM_LABEL[p]} ${badge}
+        ${META.permissions.manage ? `<button style="margin-left:auto;font-size:13px;font-weight:600;padding:4px 12px" onclick="addAcct('${p}', this)">＋ 添加账号</button>` : ""}</h3>
       <div class="sub">${esc(pInfo(p).tip || "")}</div>
       ${body}
     </div>`;
@@ -904,101 +930,28 @@ async function renderAccounts() {
   document.getElementById("view-accounts").innerHTML = `
     <div class="card">
       <h3>登录态总览</h3>
-      <div class="sub">打开页面即自动识别：读本机 cookies 目录里的登录文件，叠加最近一次在线校验结果，不用先点按钮。
-        识别只做判断、不发请求。想真正确认所有账号能不能发布，点「在线校验全部」，会逐个启用账号真启动一次无头浏览器
-        （B站跑 biliup renew）到平台验证，结果写回后自动刷新。单个账号也可以点它那一行的「在线校验」。
-        后台也会按「发布设置」里的间隔自动校验。</div>
+      <div class="sub">打开页面即自动识别：读本机 cookies 目录里的登录文件判断登录态，不用先点按钮，也不会启动浏览器。
+        能否真正发布由发布任务自身校验——发布失败多半是登录过期，到对应平台卡片重新扫码即可。</div>
       <div class="chips">${chips}</div>
       ${overview}
-      <button id="btn-check-all" onclick="checkAllAccounts(this)">在线校验全部</button>
     </div>
     ${groups}
-    ${META.permissions.manage ? `<div class="card" id="card-add">
-      <h3>添加账号</h3>
-      <div class="sub">添加后点该账号的「扫码登录」，二维码会直接显示在页面上，用对应平台的手机 App 扫即可。</div>
-      <div class="grid">
-        <div class="field"><label>平台</label><select id="new-platform">
-          ${Object.entries(PLATFORM_LABEL).map(([k,v]) => `<option value="${k}">${v}</option>`).join("")}
-        </select></div>
-        <div class="field"><label>显示名</label><input id="new-name"></div>
-      </div>
-      <div class="field"><label>负责人</label><input id="new-owner"></div>
-      <button class="primary" onclick="addAcct()">添加</button>
-    </div>` : ""}
     ${META.permissions.manage ? `<div class="card">
       <h3>发布设置</h3>
-      <div class="field" style="border:1px solid #d33;border-radius:8px;padding:10px;margin-bottom:12px">
-        <label style="display:flex;gap:8px;align-items:center;color:#d33;font-size:14px;font-weight:600">
-          <input type="checkbox" id="set-paused" ${META.settings.publish_paused ? "checked" : ""}
-            style="width:auto;margin:0"> 全局停发（勾选后不再领取任何待发布任务）</label>
-        <div class="sub">怀疑账号被限流/风控时，先勾上这个，所有排队任务立即暂停，保存生效。</div>
-      </div>
-      <div class="sub">抖音、快手首次发布或触发风控时会要求短信验证码。开启窗口后，浏览器会显示出来，
-        既能在页面填验证码，也能直接在窗口里人工完成验证。</div>
+      <div class="sub">默认后台静默运行：发布和扫码登录都不弹出浏览器窗口，需要短信验证码或扫码时，
+        会在页面顶部横幅提醒并响提示音。取消勾选则改为弹出浏览器窗口可见运行。</div>
       <div class="field"><label style="display:flex;gap:8px;align-items:center;color:inherit;font-size:14px">
-        <input type="checkbox" id="set-headed" ${META.settings.headed ? "checked" : ""}
-          style="width:auto;margin:0"> 发布时显示浏览器窗口（推荐）</label></div>
+        <input type="checkbox" id="set-bg" ${META.settings.background_mode ? "checked" : ""}
+          style="width:auto;margin:0"> 后台静默运行（推荐）</label></div>
       <div class="field" style="max-width:260px"><label>等待验证码的最长秒数</label>
         <input id="set-wait" type="number" min="30" max="1800" value="${META.settings.sms_wait_seconds}"></div>
       <div class="field" style="max-width:260px"><label>上传阶段最长秒数（超过则中断）</label>
         <input id="set-upload-wait" type="number" min="60" max="1800" value="${META.settings.upload_wait_seconds}"></div>
       <div class="field" style="max-width:260px"><label>同一账号两次发布最短间隔（分钟，0 表示不限制）</label>
         <input id="set-cooldown" type="number" min="0" max="1440" value="${META.settings.account_cooldown_minutes}"></div>
-      <div class="sub" style="margin-top:14px">后台每隔一段时间自动用无头浏览器校验一次登录态，
-        5 个平台轮流跑、不弹窗，有发布任务时自动让路。发现失效会在账号页标红并记入审计日志。</div>
-      <div class="field"><label style="display:flex;gap:8px;align-items:center;color:inherit;font-size:14px">
-        <input type="checkbox" id="set-autocheck" ${META.settings.auto_check_enabled ? "checked" : ""}
-          style="width:auto;margin:0"> 自动检查登录态</label></div>
-      <div class="field" style="max-width:260px"><label>自动检查间隔（小时）</label>
-        <input id="set-autocheck-hours" type="number" min="1" max="168" value="${META.settings.auto_check_hours}"></div>
-      ${META.settings.auto_check_last_run ? `<div class="sub">上次自动检查：${esc(META.settings.auto_check_last_run)}</div>` : ""}
       <button class="primary" onclick="saveSettings()">保存设置</button>
     </div>` : ""}`;
 
-  // 页面重新渲染后，按钮是全新的 DOM：把「在线校验全部」的真实进度同步回来，
-  // 否则切走再切回来会看到按钮变回默认态，误以为校验停了。
-  syncCheckAll();
-}
-
-function jumpAdd(p) {
-  const sel = document.getElementById("new-platform");
-  if (!sel) return;
-  sel.value = p;
-  document.getElementById("card-add").scrollIntoView({behavior: "smooth", block: "start"});
-  setTimeout(() => document.getElementById("new-name")?.focus(), 300);
-}
-
-/* 手动在线校验：真启动一次无头浏览器到平台确认，结果写回后自动刷新账号页 */
-async function checkAcct(id, btn) {
-  if (btn) { btn.disabled = true; btn.textContent = "校验中…"; }
-  try {
-    await api(`/api/accounts/${id}/check`, {method:"POST"});
-  } catch (e) {
-    toast(e.message, true);
-    if (btn) { btn.disabled = false; btn.textContent = "在线校验"; }
-    return;
-  }
-  toast("已开始在线校验（约 10–30 秒）…");
-  const before = (ACCOUNTS.find(a => a.id === id) || {}).login || {};
-  clearInterval(window._acctCheckTimer);
-  let waited = 0;
-  window._acctCheckTimer = setInterval(async () => {
-    waited += 3000;
-    let list;
-    try { list = await api("/api/accounts"); } catch { return; }
-    const now = (list.find(a => a.id === id) || {}).login || {};
-    // last_check_at 变了说明后台已写回结果
-    if (now.last_check_at !== before.last_check_at || waited >= 36000) {
-      clearInterval(window._acctCheckTimer);
-      try {
-        META = await api("/api/meta");
-        SUBMIT_DIRTY = true;
-        if (CURRENT === "accounts") await renderAccounts();
-      } catch {}
-      toast(now.last_check_at !== before.last_check_at
-        ? "在线校验完成，登录态已更新" : "校验较慢，请稍后再刷新查看");
-    }
-  }, 3000);
 }
 
 async function refreshAccounts(btn, quiet) {
@@ -1011,75 +964,21 @@ async function refreshAccounts(btn, quiet) {
   } catch (e) { toast(e.message, true); }
 }
 
-let CHECK_ALL_POLL = null;
-
-// 把校验状态反映到「在线校验全部」按钮上。每次都按当前 DOM 重新取元素，
-// 这样切界面重建按钮后仍能正确显示进度。
-function setCheckAllBtn(st) {
-  const btn = document.getElementById("btn-check-all");
-  if (!btn) return;
-  if (st && st.running) {
-    btn.disabled = true;
-    btn.textContent = st.total ? `校验中 ${st.finished}/${st.total}` : "校验中…";
-  } else {
-    btn.disabled = false;
-    btn.textContent = "在线校验全部";
-  }
-}
-
-// 后台校验是独立线程、不随界面切换停止；这里只负责持续把状态拉回来显示。
-function ensureCheckAllPolling() {
-  if (CHECK_ALL_POLL) return;
-  CHECK_ALL_POLL = setInterval(async () => {
-    let st;
-    try { st = await api("/api/accounts/check-all-state"); }
-    catch (e) { return; }              // 网络抖动不终止轮询
-    setCheckAllBtn(st);
-    if (st.running) return;
-    clearInterval(CHECK_ALL_POLL); CHECK_ALL_POLL = null;
-    toast(st.message || "在线校验完成");
-    await refreshAccounts(null, true);
-  }, 3000);
-}
-
-// 页面（或切回来时）重建后调用：若后台正在校验，立即恢复按钮进度并继续轮询。
-async function syncCheckAll() {
-  let st;
-  try { st = await api("/api/accounts/check-all-state"); }
-  catch (e) { return; }
-  setCheckAllBtn(st);
-  if (st.running) ensureCheckAllPolling();
-}
-
-async function checkAllAccounts(btn) {
-  if (btn) { btn.disabled = true; btn.textContent = "启动校验…"; }
-  try {
-    await api("/api/accounts/check-all", { method: "POST" });
-  } catch (e) {
-    if (btn) { btn.disabled = false; btn.textContent = "在线校验全部"; }
-    toast(e.message, true);
-    return;
-  }
-  ensureCheckAllPolling();
-  try { setCheckAllBtn(await api("/api/accounts/check-all-state")); } catch (e) {}
-}
-
-async function addAcct() {
-  const display_name = document.getElementById("new-name").value.trim();
-  if (!display_name) { toast("请填写显示名", true); return; }
-  const body = {
-    platform: document.getElementById("new-platform").value,
-    display_name,
-    owner: document.getElementById("new-owner").value.trim(),
-  };
+async function addAcct(platform, btn) {
+  // 一键添加：不需要填任何名字，后端自动生成「平台 #id」；连点防抖。
+  if (btn && btn.disabled) return;
+  if (btn) btn.disabled = true;
   try {
     await api("/api/accounts", {method:"POST",
-      headers:{"Content-Type":"application/json"}, body: JSON.stringify(body)});
+      headers:{"Content-Type":"application/json"}, body: JSON.stringify({platform})});
     toast("已添加，点「扫码登录」用手机扫码");
     META = await api("/api/meta");
     SUBMIT_DIRTY = true;   // 账号变化后，下次进入提交页重建账号列表
-    renderAccounts();
-  } catch (e) { toast(e.message, true); }
+    await renderAccounts();
+  } catch (e) {
+    if (btn) btn.disabled = false;
+    toast(e.message, true);
+  }
 }
 
 async function deleteAcct(id) {
@@ -1095,18 +994,38 @@ async function deleteAcct(id) {
   } catch (e) { toast(e.message, true); }
 }
 
+async function renameAcct(id) {
+  const a = ACCOUNTS.find(x => x.id === id) || {};
+  const cur = a.display_name || ("账号#" + id);
+  const input = prompt(`重命名账号（原名：${cur}）`, cur);
+  if (input === null) return;
+  const name = input.trim();
+  if (!name) { toast("显示名不能为空", true); return; }
+  if (name === cur) return;
+  try {
+    await api(`/api/accounts/${id}/rename`, {method:"POST",
+      headers:{"Content-Type":"application/json"}, body: JSON.stringify({display_name: name})});
+    toast(`已重命名为「${name}」`);
+    SUBMIT_DIRTY = true;   // 账号显示名变化，下次进入提交页重建账号列表
+    await renderAccounts();
+  } catch (e) { toast(e.message, true); }
+}
+
 /* ---------- 扫码登录弹层 ---------- */
-function openLoginModal(accountId, showWindow) {
+/* showWindow：true=弹浏览器窗口；false=后台；undefined=跟随「后台静默」设置。
+   attach：账号已在登录中时复用现有会话，不再报 409。 */
+function openLoginModal(accountId, showWindow, attach) {
   closeLoginModal();
   const acct = ACCOUNTS.find(a => a.id === accountId) || {};
   const platform = PLATFORM_LABEL[acct.platform] || "";
   const isBili = acct.platform === "bilibili";
+  const wantWindow = showWindow === undefined ? !META.settings.background_mode : !!showWindow;
   const el = document.createElement("div");
   el.id = "login-modal";
   el.className = "overlay";
   el.innerHTML = `<div class="modal">
     <h3>扫码登录 · ${esc(platform)} ${esc(acct.display_name || "")}</h3>
-    <div class="sub" id="lm-msg">${isBili ? "正在向 B站获取二维码…" : "正在启动浏览器…"}</div>
+    <div class="sub" id="lm-msg">${isBili ? "正在向 B站获取二维码…" : "正在启动登录…"}</div>
     <div class="qrbox" id="lm-qr">
       <div class="ph">${isBili
         ? "正在向 B站申请二维码…"
@@ -1114,21 +1033,23 @@ function openLoginModal(accountId, showWindow) {
     </div>
     <div class="hint" style="margin-bottom:12px">${isBili
       ? "用手机上的 <b>B站 App</b> 扫上方二维码，并在手机上确认登录。"
-      : `桌面会同时打开一个浏览器窗口，<b>请不要关闭它</b>，登录成功后它会自动关闭。扫码请扫上方网页里的二维码。`}</div>
+      : wantWindow
+        ? `浏览器窗口已弹出，<b>请不要关闭它</b>，登录成功后会自动关闭。扫码请扫上方网页里的二维码。`
+        : `登录在<b>后台运行，不会弹出浏览器窗口</b>。请扫上方网页里的二维码；若平台要求二次验证或没截到二维码，会自动切换出一个窗口提醒你。`}</div>
     <div class="row" id="lm-actions">
       <button onclick="cancelLogin(${accountId})">取消登录</button>
-      <button onclick="closeLoginModal()">关掉弹层（后台继续）</button>
     </div>
   </div>`;
   document.body.appendChild(el);
+  OPEN_LOGIN_ACCOUNT = accountId;
 
   api(`/api/accounts/${accountId}/login`, {
     method: "POST", headers: {"Content-Type": "application/json"},
-    body: JSON.stringify({show_window: !!showWindow}),
+    body: JSON.stringify({show_window: wantWindow, attach: !!attach}),
   }).catch(e => setLoginMsg(e.message));
 
-  LOGIN_POLL = setInterval(() => pollLogin(accountId, showWindow), 800);
-  pollLogin(accountId, showWindow);
+  LOGIN_POLL = setInterval(() => pollLogin(accountId), 800);
+  pollLogin(accountId);
 }
 
 function setLoginMsg(text) {
@@ -1140,9 +1061,10 @@ function closeLoginModal() {
   if (LOGIN_POLL) { clearInterval(LOGIN_POLL); LOGIN_POLL = null; }
   const el = document.getElementById("login-modal");
   if (el) el.remove();
+  OPEN_LOGIN_ACCOUNT = null;
 }
 
-async function pollLogin(accountId, showWindow) {
+async function pollLogin(accountId) {
   let s;
   try { s = await api(`/api/accounts/${accountId}/login-state`); }
   catch { return; }
@@ -1188,8 +1110,7 @@ async function pollLogin(accountId, showWindow) {
       <button onclick="closeLoginModal()">关闭</button>`);
   } else if (s.status === "waiting" || s.status === "running") {
     setActions(actions, `
-      <button onclick="cancelLogin(${accountId})">${s.cancelling ? "正在取消…" : "取消并重扫"}</button>
-      <button onclick="closeLoginModal()">关掉弹层（后台继续）</button>`);
+      <button onclick="cancelLogin(${accountId})">${s.cancelling ? "正在取消…" : "取消并重扫"}</button>`);
   }
 }
 
@@ -1210,7 +1131,7 @@ async function cancelLogin(accountId) {
 
 /* 取消 → 等后台协程真正退出（它会关浏览器、放锁）→ 再重新发起，
    否则立刻重开会被 409「正在登录中」挡住。 */
-async function restartLogin(accountId) {
+async function restartLogin(accountId, showWindow) {
   try { await api(`/api/accounts/${accountId}/login/cancel`, {method: "POST"}); } catch (e) {}
   for (let i = 0; i < 12; i++) {
     await new Promise(r => setTimeout(r, 700));
@@ -1218,7 +1139,116 @@ async function restartLogin(accountId) {
     try { s = await api(`/api/accounts/${accountId}/login-state`); } catch { break; }
     if (!s || !["running", "waiting"].includes(s.status)) break;
   }
-  openLoginModal(accountId, true);
+  openLoginModal(accountId, showWindow);
+}
+
+/* ---------- 全局提醒：验证码 / 扫码横幅 + 提示音 ---------- */
+function initAttention() {
+  if (window._attnInited) return;
+  window._attnInited = true;
+  // 浏览器要求有用户手势后才能出声：第一次点击/按键时解锁音频
+  unlockAudio();
+  document.addEventListener("pointerdown", unlockAudio);
+  document.addEventListener("keydown", unlockAudio);
+  pollAttention();
+  ATTENTION_TIMER = setInterval(pollAttention, 5000);
+}
+
+function unlockAudio() {
+  const AC = window.AudioContext || window.webkitAudioContext;
+  if (!AC) return;
+  if (!AUDIO_CTX) {
+    try { AUDIO_CTX = new AC(); } catch { AUDIO_CTX = null; }
+  }
+  if (AUDIO_CTX && AUDIO_CTX.state === "suspended") AUDIO_CTX.resume().catch(() => {});
+}
+
+/* 短的“叮”声，仅在音频已解锁且 2.5 秒内没响过时播放 */
+function beep() {
+  if (!AUDIO_CTX || AUDIO_CTX.state !== "running") return;
+  const now = Date.now();
+  if (now - LAST_BEEP < 2500) return;
+  LAST_BEEP = now;
+  try {
+    const t = AUDIO_CTX.currentTime;
+    const o = AUDIO_CTX.createOscillator(), g = AUDIO_CTX.createGain();
+    o.type = "sine"; o.frequency.value = 880;
+    g.gain.setValueAtTime(0.0001, t);
+    g.gain.exponentialRampToValueAtTime(0.16, t + 0.02);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + 0.42);
+    o.connect(g).connect(AUDIO_CTX.destination);
+    o.start(t); o.stop(t + 0.45);
+  } catch {}
+}
+
+async function pollAttention() {
+  if (!ME || document.hidden) return;   // 页面不在前台时不轮询、不响铃
+  let data;
+  try { data = await api("/api/attention"); } catch { return; }
+  const items = [];
+  (data.publish || []).forEach(p => items.push({
+    key: `pub:${p.target_id}`, kind: "publish", targetId: p.task_id,
+    label: `${PLATFORM_LABEL[p.platform] || p.platform}·${p.account_name || p.account}`,
+    text: `任务 #${p.task_id}《${p.task_title}》要求短信验证码`, action: "去填写",
+  }));
+  (data.login || []).forEach(s => {
+    if (s.account_id === OPEN_LOGIN_ACCOUNT && document.getElementById("login-modal")) return;
+    const needVerify = !!s.needs_verify;
+    const needScan = s.status === "waiting" && !!s.qrcode && !s.show_window;
+    if (!needVerify && !needScan) return;   // 可见窗口已在眼前，无需横幅
+    items.push({
+      key: `login:${s.account_id}:${needVerify ? "v" : "q"}`, kind: "login",
+      accountId: s.account_id,
+      label: `${PLATFORM_LABEL[s.platform] || s.platform}·${s.display_name || s.alias}`,
+      text: needVerify ? "需要完成安全/短信验证" : "等待扫码登录",
+      action: needVerify ? "去处理" : "去扫码",
+    });
+  });
+  renderAttention(items);
+}
+
+function renderAttention(items) {
+  const keys = new Set(items.map(i => i.key));
+  ATTENTION_MUTED.forEach(k => { if (!keys.has(k)) ATTENTION_MUTED.delete(k); });
+  const fresh = items.filter(i => !ATTENTION_MUTED.has(i.key));
+
+  if (ATTENTION_BASELINE) {
+    if (fresh.some(i => !ATTENTION_LAST_KEYS.has(i.key))) beep();   // 只在出现新提醒时响
+  } else {
+    ATTENTION_BASELINE = true;   // 首次拉取当作基线，不响铃
+  }
+  ATTENTION_LAST_KEYS = new Set(fresh.map(i => i.key));
+
+  const bar = document.getElementById("attention-bar");
+  if (!bar) return;
+  bar._items = items;
+  if (!fresh.length) { bar.className = ""; bar.innerHTML = ""; return; }
+  bar.className = "on";
+  bar.innerHTML = `<div class="inner">
+    <span class="at-title">需要你处理</span>
+    ${fresh.map(i => `<span class="at-item">${esc(i.label)}：${esc(i.text)}
+      <button class="primary" onclick="handleAttention('${i.kind}','${i.key}')">${esc(i.action)}</button></span>`).join("")}
+    <button class="at-close" title="暂时忽略这些提醒" onclick="dismissAttention()">×</button>
+  </div>`;
+}
+
+async function handleAttention(kind, key) {
+  const bar = document.getElementById("attention-bar");
+  const item = ((bar && bar._items) || []).find(i => i.key === key);
+  if (!item) return;
+  if (kind === "publish") {
+    await switchView("tasks");
+    await openTask(item.targetId);
+  } else {
+    await switchView("accounts");
+    openLoginModal(item.accountId, undefined, true);
+  }
+}
+
+function dismissAttention() {
+  ATTENTION_MUTED = new Set(ATTENTION_LAST_KEYS);
+  const bar = document.getElementById("attention-bar");
+  renderAttention((bar && bar._items) || []);
 }
 
 /* ---------- 视图：审计 ---------- */

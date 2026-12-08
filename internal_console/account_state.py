@@ -1,15 +1,14 @@
 """账号登录态的本地识别层。
 
-设计原则：**识别不能启动浏览器**。页面一打开就要能看到 5 个平台各自的登录态，
+设计原则：**识别不能启动浏览器**。页面一打开就要能看到各平台账号的登录态，
 如果每个账号都真跑一次 cookie_auth，一个页面要等好几分钟，还会互相抢锁。
 
-所以这里只做三件便宜的事：
+所以这里只做两件便宜的事：
 1. 看 cookies/<platform>_<alias>.json 在不在、多大、什么时候更新的；
-2. 解析文件里的 cookie 名，对照各平台"登录后才会有的关键 cookie"；
-3. 叠加数据库里上一次在线校验（sau <platform> check）的结果。
+2. 解析文件里的 cookie 名，对照各平台"登录后才会有的关键 cookie"。
 
-结论分 5 档：未登录 / 登录态不完整 / 已失效 / 可能过期 / 已登录（分"已校验"与"待校验"）。
-精确结论由后台自动在线校验得出，这里只负责让页面永远有话说，不出现空白。
+结论分几档：未登录 / 登录态不完整 / 待确认 / 可能过期 / 已登录。
+能不能真正发布由发布流程自身校验——发布失败多半是登录过期，重新扫码即可。
 """
 from __future__ import annotations
 
@@ -61,17 +60,14 @@ PLATFORM_LOGIN = {
 
 STATE_LABEL = {
     "ok": "已登录",
-    "unverified": "已登录·待校验",
     "unknown": "待确认",
     "stale": "可能已过期",
-    "invalid": "已失效",
     "broken": "登录态不完整",
     "missing": "未登录",
 }
 
 # 排序用：越靠前越"需要处理"
-_SEVERITY = {"invalid": 0, "missing": 1, "broken": 2, "stale": 3, "unknown": 3,
-             "unverified": 4, "ok": 5}
+_SEVERITY = {"missing": 1, "broken": 2, "stale": 3, "unknown": 3, "ok": 5}
 
 
 def cookie_path(platform: str, alias: str) -> Path:
@@ -110,19 +106,8 @@ def _ago(hours: float) -> str:
     return f"{int(hours // 24)} 天前"
 
 
-def _check_age_hours(last_check_at: str | None) -> float | None:
-    """把 last_check_at（"%Y-%m-%d %H:%M:%S"）换算成距今多少小时。"""
-    if not last_check_at:
-        return None
-    try:
-        t = time.mktime(time.strptime(last_check_at, "%Y-%m-%d %H:%M:%S"))
-    except (ValueError, TypeError):
-        return None
-    return (time.time() - t) / 3600
-
-
-def describe(platform: str, alias: str, last_check_ok=None, last_check_at: str | None = None) -> dict:
-    """给出单个账号的登录态结论与页面提示文案。"""
+def describe(platform: str, alias: str) -> dict:
+    """给出单个账号的登录态结论与页面提示文案（纯本地文件识别，不启动浏览器）。"""
     meta = PLATFORM_LOGIN.get(platform, {})
     label = meta.get("label", platform)
     mode = meta.get("mode", "web")
@@ -142,7 +127,6 @@ def describe(platform: str, alias: str, last_check_ok=None, last_check_at: str |
         "cookie_updated_at": None,
         "age_hours": None,
         "matched_keys": 0,
-        "last_check_at": last_check_at,
     }
 
     def done(state: str, hint: str, action: str) -> dict:
@@ -151,7 +135,7 @@ def describe(platform: str, alias: str, last_check_ok=None, last_check_at: str |
             "state_label": STATE_LABEL[state],
             "severity": _SEVERITY[state],
             "hint": hint,
-            "action": action,      # scan / check / terminal / none
+            "action": action,      # scan / terminal / none
         })
         return info
 
@@ -160,7 +144,7 @@ def describe(platform: str, alias: str, last_check_ok=None, last_check_at: str |
         if mode == "terminal":
             return done("missing",
                         f"还没有 B站登录态。B站不支持网页代跑，请在本机终端执行 {login_cmd}，"
-                        "扫码完成后后台会自动校验登录态。",
+                        "扫码完成后即可发布。",
                         "terminal")
         return done("missing",
                     f"还没有{label}登录态。点「扫码登录」，二维码会直接显示在页面上，"
@@ -186,44 +170,24 @@ def describe(platform: str, alias: str, last_check_ok=None, last_check_at: str |
     matched = len(names & keys)
     info["matched_keys"] = matched
     if keys and not matched:
-        # 没匹配到关键 cookie 不代表一定没登录（平台可能改名），只提示去确认，
+        # 没匹配到关键 cookie 不代表一定没登录（平台可能改名），只提示一下，
         # 不阻断提交，避免误伤真正能用的账号
         return done("unknown",
                     f"文件里有 {len(names)} 个 cookie，但没识别到{label}的关键登录凭证"
-                    f"（{('/'.join(sorted(keys)))}）。可能是登录没有完成，也可能只是平台改了 cookie 名，"
-                    "稍后后台自动在线校验会确认它是否可用。",
-                    "check")
+                    f"（{('/'.join(sorted(keys)))}）。可能登录没完成，也可能只是平台改了 cookie 名；"
+                    "先试着发布，失败就重新扫码登录。",
+                    "scan")
 
-    # 3) 上一次在线校验的结论最可信，优先采用
-    if last_check_ok == 0:
-        return done("invalid",
-                    f"上次在线校验{('（' + last_check_at + '）') if last_check_at else ''}判定登录态已失效。"
-                    + ("请在本机终端重新执行 " + login_cmd if mode == "terminal"
-                       else "点「扫码登录」重新扫码即可。"),
-                    "terminal" if mode == "terminal" else "scan")
-    if last_check_ok == 1:
-        # "有效"结论也有保质期：很久以前校验通过、期间 cookie 可能早已失效，
-        # 不能拿几周前的 ok 继续宣称"可以直接发布"。
-        checked_age = _check_age_hours(last_check_at)
-        if checked_age is not None and checked_age > STALE_HOURS:
-            return done("stale",
-                        f"上次在线校验是 {_ago(checked_age)}（{last_check_at}），距今较久，"
-                        "账号可能已过期。建议点「在线校验」确认，或重新扫码后再发布。",
-                        "check")
-        return done("ok",
-                    f"登录态有效（最近确认：{last_check_at or '刚刚'}），可以直接发布。",
-                    "none")
-
-    # 4) 只做了本地识别
+    # 3) 本地识别认为可用（能否真正发布由发布流程自身校验）
     if age > STALE_HOURS:
         return done("stale",
                     f"登录态文件更新于 {_ago(age)}，平台侧可能已经过期。"
-                    "建议等后台自动在线校验确认有效后再发布。",
-                    "check")
-    return done("unverified",
-                f"已识别到{label}登录凭证（{matched} 个关键 cookie，{_ago(age)}更新），"
-                "尚未在线校验，后台稍后会自动确认是否仍有效。",
-                "check")
+                    "发布失败的话，重新扫码登录即可。",
+                    "scan")
+    return done("ok",
+                f"已识别到{label}登录凭证（{matched} 个关键 cookie，{_ago(age)}更新），可以直接发布；"
+                "发布失败多半是登录过期，重新扫码即可。",
+                "none")
 
 
 def enrich(rows) -> list[dict]:
@@ -231,10 +195,7 @@ def enrich(rows) -> list[dict]:
     out = []
     for row in rows:
         data = dict(row)
-        data["login"] = describe(
-            data.get("platform", ""), data.get("alias", ""),
-            data.get("last_check_ok"), data.get("last_check_at"),
-        )
+        data["login"] = describe(data.get("platform", ""), data.get("alias", ""))
         out.append(data)
     return out
 
@@ -259,7 +220,7 @@ def summary(accounts: list[dict]) -> dict:
             continue
         bucket["accounts"] += 1
         state = login.get("state", "missing")
-        if state in ("ok", "unverified"):
+        if state == "ok":
             bucket["ready"] += 1
         if state != "ok":
             bucket["problems"].append({

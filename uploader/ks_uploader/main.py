@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import inspect
 import os
 from datetime import datetime
@@ -154,7 +155,67 @@ async def _dump_page_debug(page, tag: str) -> str:
         (base / f"{tag}_{ts}.html").write_text(await page.content(), encoding="utf-8")
     except Exception:
         pass
+    # 「扫码验证」等风控弹窗常渲染在跨域 iframe 里，主文档 content() 抓不到，
+    # 这里把每个 frame 的 URL 与 HTML 也单独存一份，便于排查。
+    try:
+        lines = []
+        for i, fr in enumerate(getattr(page, "frames", []) or []):
+            frm_url = ""
+            try:
+                frm_url = fr.url
+            except Exception:
+                pass
+            lines.append(f"frame{i}: {frm_url}")
+            if fr != page.main_frame:
+                try:
+                    (base / f"{tag}_{ts}_frame{i}.html").write_text(
+                        await fr.content(), encoding="utf-8"
+                    )
+                except Exception:
+                    pass
+        (base / f"{tag}_{ts}_frames.txt").write_text("\n".join(lines), encoding="utf-8")
+    except Exception:
+        pass
     return str(base.resolve())
+
+
+# 快手发布前偶尔会弹「扫码验证」风控（多在跨域 iframe 里，必须用快手App扫码）。
+# 命中这些文案/URL 即认为需要人工扫码验证。
+_SCAN_VERIFY_TEXTS = ("扫码验证", "二维码已失效", "扫一扫", "扫描二维码", "身份验证", "安全验证")
+
+
+async def _detect_scan_verification(page) -> str | None:
+    """检测上传页是否出现「扫码验证」风控弹窗，返回命中简述；未命中返回 None。
+
+    仅在二维码「已失效」时点一次刷新换新码，避免用户正在扫码时二维码被换掉。
+    """
+    for fr in getattr(page, "frames", []) or []:
+        try:
+            url = fr.url or ""
+        except Exception:
+            url = ""
+        hit = any(k in url.lower() for k in ("verify", "captcha", "security", "risk", "challenge"))
+        if not hit:
+            try:
+                for text in _SCAN_VERIFY_TEXTS:
+                    if await fr.get_by_text(text, exact=False).count():
+                        hit = True
+                        break
+            except Exception:
+                pass
+        if hit:
+            try:
+                expired = fr.get_by_text("二维码已失效", exact=False).first
+                if await expired.count():
+                    for label in ("点击刷新", "刷新"):
+                        btn = fr.get_by_text(label, exact=False).first
+                        if await btn.count():
+                            await btn.click(timeout=2000)
+                            break
+            except Exception:
+                pass
+            return url or "扫码验证弹窗"
+    return None
 
 
 async def _wait_for_upload_button(page, tag: str = "upload"):
@@ -318,7 +379,17 @@ async def _extract_ks_qrcode_src(page: Page) -> str:
 
 async def _save_ks_qrcode(page: Page, account_file: str, previous_qrcode_path: Path | None = None, qrcode_callback=None) -> dict:
     qrcode_src = await _extract_ks_qrcode_src(page)
-    qrcode_path = save_data_url_image(qrcode_src, build_login_qrcode_path(account_file, suffix="ks_login_qrcode"))
+    qrcode_path = build_login_qrcode_path(account_file, suffix="ks_login_qrcode")
+    if qrcode_src.startswith("data:image/"):
+        save_data_url_image(qrcode_src, qrcode_path)
+        image_data_url = qrcode_src
+    else:
+        # src 不是内联图（相对/跨域）时不能当 data URL 存，会直接抛错让登录失败；
+        # 改为截元素拿真实像素，既落盘也回传可用的 data URL。
+        qrcode_path.parent.mkdir(parents=True, exist_ok=True)
+        qrcode_img = page.locator('main#login-form div.qr-login img[alt="qrcode"]').first
+        png = await qrcode_img.screenshot(path=str(qrcode_path))
+        image_data_url = "data:image/png;base64," + base64.b64encode(png).decode()
 
     if previous_qrcode_path and previous_qrcode_path != qrcode_path:
         if remove_qrcode_file(previous_qrcode_path):
@@ -333,7 +404,7 @@ async def _save_ks_qrcode(page: Page, account_file: str, previous_qrcode_path: P
 
     qrcode_info = {
         "image_path": str(qrcode_path),
-        "image_data_url": qrcode_src,
+        "image_data_url": image_data_url,
     }
     await _emit_qrcode_callback(qrcode_callback, qrcode_info)
     return qrcode_info
@@ -822,6 +893,9 @@ class KSVideo(KSBaseUploader):
             loop = asyncio.get_running_loop()
             upload_deadline = loop.time() + KUAISHOU_UPLOAD_TIMEOUT_SECONDS
             retry_count = 0
+            upload_stuck_since = None      # 「上传中」持续出现的起始时刻，用于停滞诊断
+            stuck_dumped = False
+            verify_warned = False          # 是否已提示「扫码验证」
             while loop.time() < upload_deadline:
                 try:
                     # 上传过程中也可能再弹手机号验证，弹窗挡着时上传进度会一直卡住
@@ -835,8 +909,36 @@ class KSVideo(KSBaseUploader):
                         kuaishou_logger.success(_msg("🥳", "视频已经传完啦"))
                         break
 
+                    # 每隔约 12 秒检查一次「扫码验证」风控弹窗（跨域 iframe，主文档看不到）。
+                    # 无头模式看不到二维码，只能明确报错让用户改用可见窗口；可见窗口则提示扫码并继续等待。
+                    if retry_count % 6 == 0:
+                        verify_hint = await _detect_scan_verification(page)
+                        if verify_hint:
+                            if self.headless:
+                                dbg = await _dump_page_debug(page, "scan_verify")
+                                raise RuntimeError(
+                                    "快手要求「扫码验证」（风控）。当前是无头模式，看不到二维码、无法人工扫码。"
+                                    "请在控制台关闭「后台静默」改用可见窗口后重试，并在弹出的浏览器窗口里"
+                                    f"用快手 App 扫码完成验证。诊断产物：{dbg}"
+                                )
+                            if not verify_warned:
+                                kuaishou_logger.warning(_msg(
+                                    "📵",
+                                    "快手弹出「扫码验证」，请在弹出的浏览器窗口用快手 App 扫码完成验证；"
+                                    "脚本会继续等待，验证通过后自动继续上传"))
+                                verify_warned = True
+
                     if retry_count % 5 == 0:
                         kuaishou_logger.info(_msg("🏃", "小人正在努力上传视频"))
+
+                    # 「上传中」长时间不消失时抓一次页面快照，便于下次对照真实卡住位置
+                    #（到底是上传进度卡 0%、还是已传完但文案没清、或被弹回首页）。
+                    if upload_stuck_since is None:
+                        upload_stuck_since = loop.time()
+                    if not stuck_dumped and loop.time() - upload_stuck_since > 120:
+                        dbg = await _dump_page_debug(page, "upload_stuck")
+                        kuaishou_logger.warning(_msg("📸", f"上传已停滞超过 120 秒，诊断截图/HTML：{dbg}"))
+                        stuck_dumped = True
 
                     if await page.locator("text=上传失败").count():
                         await self.handle_upload_error(page)
@@ -852,8 +954,10 @@ class KSVideo(KSBaseUploader):
                     await asyncio.sleep(2)
                 retry_count += 1
             else:
+                dbg = await _dump_page_debug(page, "upload_timeout")
                 raise TimeoutError(
-                    f"等待快手视频上传完成超时（>{KUAISHOU_UPLOAD_TIMEOUT_SECONDS}秒），已停止发布"
+                    f"等待快手视频上传完成超时（>{KUAISHOU_UPLOAD_TIMEOUT_SECONDS}秒），已停止发布。"
+                    f"诊断产物：{dbg}"
                 )
 
             await self.set_thumbnail(page)

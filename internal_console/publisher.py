@@ -16,7 +16,7 @@ import time
 from datetime import datetime, timedelta
 from pathlib import Path
 
-from . import account_state, db, media
+from . import db, media
 
 PLATFORM_LABEL = {
     "douyin": "抖音",
@@ -40,8 +40,6 @@ THUMBNAIL_FLAG = {
 # 多传这个参数会直接 unrecognized arguments 报错
 NO_RUNTIME_FLAGS = {"bilibili"}
 TASK_TIMEOUT = 30 * 60          # 单次上传上限，防止浏览器卡死占住队列
-CHECK_TIMEOUT = 3 * 60
-AUTO_CHECK_TICK = 30            # 自动检查调度线程多久看一次是否到点（秒）
 LOG_DIR = db.DATA_DIR / "logs"  # 每次执行的完整输出，卡住时可直接 tail
 
 # 上游约定：把验证码写进仓库根目录的文件，它读到后会填入并删除。
@@ -76,6 +74,12 @@ _PLATFORM_LOCKS = {name: threading.Lock() for name in PLATFORM_LABEL}
 _FALLBACK_LOCK = threading.Lock()
 _worker_started = False
 
+# 正在运行的发布子进程，按 target_id 索引，供「取消发布」按需结束。
+# _CANCELLED 记录被用户取消的 target，worker 收尾时据此把结果写成「已取消发布」。
+_RUNNING: dict[int, subprocess.Popen] = {}
+_CANCELLED: set[int] = set()
+_RUNNING_LOCK = threading.Lock()
+
 
 def platform_lock(platform: str) -> threading.Lock:
     """取某平台的浏览器锁；未知平台退回一把全局兜底锁。"""
@@ -87,7 +91,8 @@ def clean_line(line: str) -> str:
 
 
 def headed_enabled() -> bool:
-    return db.get_setting("headed") != "0"
+    """是否弹出浏览器窗口运行（后台静默模式的“否”）。"""
+    return db.get_setting("background_mode") == "0"
 
 
 def write_verify_code(code: str, platform: str) -> None:
@@ -152,10 +157,6 @@ def recover_stale() -> None:
 
 def _claim_next():
     """取出下一条待执行目标，并立即占位。"""
-    # 全局停发开关：置 1 后完全不领新任务，用于出事时立即止损
-    if db.get_setting("publish_paused") == "1":
-        return None
-
     # 账号冷却：同一平台+账号上一次尝试结束后 N 分钟内不再开始新的，防止失败后
     # 被反复重试、对同一个号连续猛发（这是触发平台风控的主要原因之一）。
     try:
@@ -253,6 +254,26 @@ def _kill_tree(proc: subprocess.Popen | None) -> None:
         pass
 
 
+def cancel_target(target_id: int) -> bool:
+    """取消一条发布目标：标记取消并尽力结束正在跑的子进程树。
+
+    返回 True 表示当时确实有进程在跑（已被结束）；False 表示它在排队或
+    正处于两次尝试之间，worker 会在下次收尾时按 _CANCELLED 记为已取消。
+    """
+    with _RUNNING_LOCK:
+        _CANCELLED.add(target_id)
+        proc = _RUNNING.get(target_id)
+    if proc is not None:
+        _kill_tree(proc)
+        return True
+    return False
+
+
+def was_cancelled(target_id: int) -> bool:
+    with _RUNNING_LOCK:
+        return target_id in _CANCELLED
+
+
 def _execute_once(argv, log_path: Path, vcode: Path, target_id: int,
                   sms_wait: int, upload_wait: int) -> dict:
     """跑一次发布子进程，返回结果字典：
@@ -278,7 +299,8 @@ def _execute_once(argv, log_path: Path, vcode: Path, target_id: int,
 
                 if not sms_seen["ts"] and any(m in line for m in SMS_MARKERS):
                     sms_seen["ts"] = time.time()
-                if not flagged and "等待验证码输入" in line:
+                # 若验证码文件已存在（用户已提前提交），不要再亮「需要验证码」，否则会误报
+                if not flagged and "等待验证码输入" in line and not vcode.exists():
                     flagged = True
                     db.execute("UPDATE targets SET needs_code=1 WHERE id=?", (target_id,))
 
@@ -307,9 +329,6 @@ def _execute_once(argv, log_path: Path, vcode: Path, target_id: int,
         env["PYTHONIOENCODING"] = "utf-8"
         # 让子进程（快手等）等验证码的时长与控制台设置一致，避免两边各等一套
         env["SAU_SMS_WAIT_SECONDS"] = str(sms_wait)
-        # 提交前账号页已校验登录态，发布时跳过上游的二次 cookie 校验，
-        # 每平台省一次额外浏览器启动（实测 7~30 秒）。仅发布子进程生效，check 不受影响。
-        env["SAU_SKIP_COOKIE_CHECK"] = "1"
         env["SAU_VERIFY_CODE_FILE"] = str(vcode)
         proc = subprocess.Popen(
             argv,
@@ -322,6 +341,11 @@ def _execute_once(argv, log_path: Path, vcode: Path, target_id: int,
             bufsize=1,
             env=env,
         )
+        with _RUNNING_LOCK:
+            _RUNNING[target_id] = proc
+            cancelled_now = target_id in _CANCELLED
+        if cancelled_now:               # 起进程前就被取消：立刻收手，别真发出去
+            _kill_tree(proc)
     except Exception as exc:                       # noqa: BLE001 兜底记录，不让线程退出
         return {"ok": False, "output": "", "returncode": None,
                 "timeout": False, "sms": False, "upload": False,
@@ -354,6 +378,8 @@ def _execute_once(argv, log_path: Path, vcode: Path, target_id: int,
             break
         time.sleep(1)
     thread.join(timeout=10)
+    with _RUNNING_LOCK:
+        _RUNNING.pop(target_id, None)
 
     output = "".join(chunks).strip()
     ok = (not timeout_hit) and (not sms_hit) and (not upload_hit) and (not risk_hit) \
@@ -403,7 +429,9 @@ def _run_target(row) -> None:
     log_path = LOG_DIR / f"task{row['task_id']}_target{row['id']}.log"
     vcode = verify_code_path(row["platform"])
     sms_wait = max(30, int(db.get_setting("sms_wait_seconds") or 240))
-    upload_wait = max(60, int(db.get_setting("upload_wait_seconds") or 300))
+    # 上传看门狗须高于各平台自身的上传超时（快手内部等 480 秒），否则会在子进程
+    # 自己超时/落盘诊断之前就被这里提前杀掉，看不到真正的卡点。故默认给到 10 分钟。
+    upload_wait = max(60, int(db.get_setting("upload_wait_seconds") or 600))
 
     final: dict = {}
     with platform_lock(row["platform"]):
@@ -411,6 +439,8 @@ def _run_target(row) -> None:
             vcode.unlink(missing_ok=True)   # 清掉上一轮残留，避免误用过期验证码
             final = _execute_once(argv, log_path, vcode, row["id"], sms_wait, upload_wait)
             if final["ok"]:
+                break
+            if was_cancelled(row["id"]):   # 已取消就不再重试，避免被当成瞬时故障再发一遍
                 break
             if attempt < MAX_ATTEMPTS and _is_transient_failure(final):
                 label = PLATFORM_LABEL.get(row["platform"], row["platform"])
@@ -449,11 +479,18 @@ def _run_target(row) -> None:
         tail = output[-1500:]
         error = tail or f"退出码 {final['returncode']}，且没有任何输出。日志：{log_path}"
 
+    # 用户点了「取消发布」：不论子进程怎么退出，结果一律记成已取消
+    if was_cancelled(row["id"]):
+        ok = False
+        error = "已取消发布"
+
     vcode.unlink(missing_ok=True)
     db.execute(
         "UPDATE targets SET status=?, output=?, error=?, finished_at=?, needs_code=0 WHERE id=?",
         ("success" if ok else "failed", output[-4000:], error, db.now(), row["id"]),
     )
+    with _RUNNING_LOCK:
+        _CANCELLED.discard(row["id"])
     label = PLATFORM_LABEL.get(row["platform"], row["platform"])
     db.audit(
         "system",
@@ -485,96 +522,6 @@ def start() -> None:
     _worker_started = True
     recover_stale()
     threading.Thread(target=_loop, name="publish-worker", daemon=True).start()
-    threading.Thread(target=_auto_check_loop, name="auto-check-worker", daemon=True).start()
-
-
-def check_account_locked(platform: str, alias: str) -> tuple[bool, str]:
-    """真实启动一次无头浏览器校验登录态。
-
-    **调用方必须已持有该平台的锁**（例如扫码登录流程内部，本就拿着锁），
-    这里不再重复加锁，否则 non-reentrant 的 Lock 会把自己锁死。
-    普通场景请改用下面的 check_account。
-    """
-    argv = [
-        sys.executable, "-X", "utf8", str(db.ROOT_DIR / "sau_cli.py"),
-        platform, "check", "--account", alias,
-    ]
-    try:
-        proc = subprocess.run(
-            argv, cwd=str(db.ROOT_DIR), capture_output=True,
-            encoding="utf-8", errors="replace", timeout=CHECK_TIMEOUT,
-            env={**os.environ, "PYTHONIOENCODING": "utf-8", "PYTHONUTF8": "1"},
-        )
-        text = ((proc.stdout or "") + (proc.stderr or "")).strip()
-        return proc.returncode == 0 and "valid" in text.lower(), text[-1500:]
-    except subprocess.TimeoutExpired:
-        return False, f"检查超时（超过 {CHECK_TIMEOUT // 60} 分钟）"
-    except Exception as exc:                       # noqa: BLE001
-        return False, f"检查失败：{exc}"
-
-
-def check_account(platform: str, alias: str) -> tuple[bool, str]:
-    """检查登录态，会真实启动一次浏览器，因此和发布共用锁。"""
-    with platform_lock(platform):
-        return check_account_locked(platform, alias)
-
-
-def _has_pending_publish() -> bool:
-    """只探测队列里有没有待发布，不下单认领，供自动检查让路用。"""
-    return db.one(
-        "SELECT 1 FROM targets tg JOIN tasks tk ON tk.id = tg.task_id"
-        " WHERE tg.status = 'pending' AND tk.status IN ('queued','approved','running')"
-        " LIMIT 1"
-    ) is not None
-
-
-def _auto_check_due() -> bool:
-    """是否到了该跑下一轮自动检查的时间。"""
-    if db.get_setting("auto_check_enabled") == "0":
-        return False
-    try:
-        hours = max(1, min(168, int(db.get_setting("auto_check_hours") or 24)))
-    except (TypeError, ValueError):
-        hours = 24
-    try:
-        last = float(db.get_setting("auto_check_last_run") or 0)
-    except (TypeError, ValueError):
-        last = 0.0
-    return time.time() - last >= hours * 3600
-
-
-def run_auto_check() -> bool:
-    """对启用账号跑一轮无头登录态检查，结果写回账号表。
-
-    返回 True 表示本轮完整跑完并已更新计时；返回 False 表示中途发现有待发布
-    任务、主动让路（不更新计时，下一轮调度会再补）。
-    """
-    accounts = db.query("SELECT * FROM accounts WHERE enabled = 1 ORDER BY platform, id")
-    for row in accounts:
-        if _has_pending_publish():
-            return False                      # 有活要先发，检查让路
-        if not account_state.cookie_path(row["platform"], row["alias"]).exists():
-            continue                          # 没 cookie 文件，跑 CLI 只会白启动一次浏览器
-        ok, detail = check_account(row["platform"], row["alias"])
-        db.execute(
-            "UPDATE accounts SET last_check_at=?, last_check_ok=? WHERE id=?",
-            (db.now(), 1 if ok else 0, row["id"]),
-        )
-        label = PLATFORM_LABEL.get(row["platform"], row["platform"])
-        db.audit("system", "自动检查登录态", f"{label}/{row['alias']}",
-                 "有效" if ok else detail[:300])
-    db.set_setting("auto_check_last_run", str(time.time()))
-    return True
-
-
-def _auto_check_loop() -> None:
-    while True:
-        try:
-            if _auto_check_due() and not _has_pending_publish():
-                run_auto_check()
-        except Exception:                       # noqa: BLE001 调度线程不能因单次异常退出
-            pass
-        time.sleep(AUTO_CHECK_TICK)
 
 
 def login_hint(platform: str, alias: str) -> str:

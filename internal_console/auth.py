@@ -13,7 +13,9 @@ from fastapi import HTTPException, Request
 from . import db
 
 COOKIE_NAME = "sau_console"
-SESSION_DAYS = 7
+# 工作台自身登录的保持天数。内网工具、单机使用，没必要每周重登；
+# 同局域网多账号共享，30 天兼顾便利与安全，可按需再调长。
+SESSION_DAYS = 30
 ROLES = {"submitter": "使用人", "admin": "管理员"}
 
 

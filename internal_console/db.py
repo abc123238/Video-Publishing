@@ -158,12 +158,11 @@ def audit(actor: str, action: str, obj: str = "", detail: str = "") -> None:
 
 
 DEFAULT_SETTINGS = {
-    "headed": "1",           # 发布时是否弹出浏览器窗口（遇到验证码需要人工处理时必须有）
+    "background_mode": "1",  # 1=后台静默（默认，需验证码时网页提醒）；0=弹出浏览器窗口可见运行
     "sms_wait_seconds": "240",  # 等待短信验证码输入的最长时间，超时则中断而不是空转
     "upload_wait_seconds": "300",  # 上传阶段最长等待，防止页面被弹回后无限空转
     "auto_check_enabled": "1",  # 后台定时对启用账号在线校验登录态
     "auto_check_hours": "24",   # 自动检查间隔（小时）
-    "publish_paused": "0",      # 全局停发开关：置 1 后不再领取任何待发布任务（止损用）
     "account_cooldown_minutes": "15",  # 同一账号两次发布尝试之间的最短间隔（分钟）
 }
 

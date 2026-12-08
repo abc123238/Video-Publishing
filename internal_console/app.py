@@ -64,8 +64,12 @@ SCHEDULE_RE = re.compile(r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$")
 
 
 def _solo() -> bool:
-    """个人单机版（免密）模式：本地打开即用，不需要账号密码。"""
-    return os.environ.get("SAU_SOLO") == "1"
+    """个人单机版：本地打开即用，不需要账号密码。
+
+    本工作台定位为「个人自用」，恒为单机免密模式；配合 run.py 强制只监听
+    127.0.0.1，避免无鉴权的发布能力被局域网访问。
+    """
+    return True
 
 
 @asynccontextmanager
@@ -197,7 +201,8 @@ async def login(payload: dict):
     db.audit(user["username"], "登录", user["username"])
     resp = JSONResponse({"username": user["username"], "display_name": user["display_name"],
                          "role": user["role"]})
-    resp.set_cookie(auth.COOKIE_NAME, token, httponly=True, samesite="lax", max_age=86400 * 7)
+    resp.set_cookie(auth.COOKIE_NAME, token, httponly=True, samesite="lax",
+                    max_age=86400 * auth.SESSION_DAYS)
     return resp
 
 
@@ -274,39 +279,42 @@ def accounts_summary(user=Depends(user_dep)):
     return account_state.summary(accounts)
 
 
-def _unique_alias(platform: str, display_name: str) -> str:
-    """按显示名生成该平台下唯一的英文别名。
-
-    别名只在本地会话文件 cookies/<platform>_<alias>.json 与命令行里用，
-    不再让使用者填写、也不在界面上展示；由显示名派生，冲突时加序号。
-    """
-    base = re.sub(r"[^a-z0-9]+", "_", (display_name or "").lower()).strip("_")[:30] or "acc"
-    candidate, i = base, 2
-    while db.one("SELECT id FROM accounts WHERE platform=? AND alias=?", (platform, candidate)):
-        candidate = f"{base}_{i}"[:40]
-        i += 1
-    return candidate
-
-
 @app.post("/api/accounts")
 async def add_account(payload: dict, user=Depends(user_dep)):
     auth.require(user, "submitter")
     platform = str(payload.get("platform", ""))
     if platform not in PLATFORMS:
         raise HTTPException(status_code=400, detail="不支持的平台")
-    display_name = str(payload.get("display_name", "")).strip()
-    alias = str(payload.get("alias", "")).strip() or _unique_alias(platform, display_name)
-    if not re.fullmatch(r"[A-Za-z0-9_\-]{1,40}", alias):
-        raise HTTPException(status_code=400, detail="生成的账号标识不合法，请换个显示名")
-    if db.one("SELECT id FROM accounts WHERE platform=? AND alias=?", (platform, alias)):
-        raise HTTPException(status_code=400, detail="该平台下已存在同名账号")
-    db.execute(
-        "INSERT INTO accounts (platform, alias, display_name, owner, note) VALUES (?,?,?,?,?)",
-        (platform, alias, display_name,
-         str(payload.get("owner", "")).strip(), str(payload.get("note", ""))),
+    # 账号只有一个标识符＝自增 id：先占位插入拿到 id，再把 id 写进 alias 作为本地登录文件名。
+    # 显示名默认「平台 #id」，之后可随时「重命名」；重命名不影响登录文件。
+    tmp_alias = "tmp_" + uuid.uuid4().hex[:12]
+    rowid = db.execute(
+        "INSERT INTO accounts (platform, alias, display_name, note) VALUES (?,?,?,?)",
+        (platform, tmp_alias, "", str(payload.get("note", "")).strip()),
     )
+    alias = str(rowid)
+    display_name = f"{PLATFORMS.get(platform, platform)} #{rowid}"
+    db.execute("UPDATE accounts SET alias=?, display_name=? WHERE id=?", (alias, display_name, rowid))
     db.audit(user["username"], "新增账号", f"{platform}/{alias}")
-    return {"ok": True, "login_command": publisher.login_hint(platform, alias)}
+    return {"ok": True, "id": rowid, "display_name": display_name,
+            "login_command": publisher.login_hint(platform, alias)}
+
+
+@app.post("/api/accounts/{account_id}/rename")
+def rename_account(account_id: int, payload: dict, user=Depends(user_dep)):
+    """只改显示名，不动别名——别名决定本地登录文件名，改名不能让登录态失效。"""
+    auth.require(user, "admin")
+    row = db.one("SELECT * FROM accounts WHERE id = ?", (account_id,))
+    if not row:
+        raise HTTPException(status_code=404, detail="账号不存在")
+    name = str(payload.get("display_name", "")).strip()
+    if not name:
+        raise HTTPException(status_code=400, detail="显示名不能为空")
+    if len(name) > 40:
+        raise HTTPException(status_code=400, detail="显示名最长 40 个字符")
+    db.execute("UPDATE accounts SET display_name = ? WHERE id = ?", (name, account_id))
+    db.audit(user["username"], "重命名账号", f"{row['platform']}/{row['alias']}", name[:200])
+    return {"ok": True, "display_name": name}
 
 
 @app.delete("/api/accounts/{account_id}")
@@ -352,7 +360,15 @@ def start_login(account_id: int, payload: dict | None = None, user=Depends(user_
     row = db.one("SELECT * FROM accounts WHERE id = ?", (account_id,))
     if not row:
         raise HTTPException(status_code=404, detail="账号不存在")
-    show_window = bool((payload or {}).get("show_window", True))
+    payload = payload or {}
+    # 未显式指定时跟随“后台静默”设置：后台模式下不弹窗，等需要人工再自动升级为可见窗口
+    if "show_window" in payload:
+        show_window = bool(payload["show_window"])
+    else:
+        show_window = db.get_setting("background_mode") == "0"
+    # 幂等挂接：提醒横幅点「去处理」时账号可能已在登录中，直接复用现有会话，不再返回 409
+    if payload.get("attach") and login_flow.get_state(account_id).get("status") in ("running", "waiting"):
+        return {"ok": True, "attached": True}
     result = login_flow.start(row, show_window=show_window)
     if not result.get("ok"):
         raise HTTPException(status_code=409, detail=result.get("message", "启动失败"))
@@ -383,122 +399,6 @@ def cancel_login(account_id: int, user=Depends(user_dep)):
     return result
 
 
-# 正在手动在线校验的账号 id，防止同一账号被重复点、并发启动多个浏览器
-_CHECKING: set[int] = set()
-_CHECKING_LOCK = threading.Lock()
-
-# 「在线校验全部」的后台任务进度；同一时刻只跑一轮，前端轮询这个状态
-_CHECK_ALL_STATE: dict = {
-    "running": False, "done": False, "total": 0, "finished": 0,
-    "message": "", "started": 0.0,
-}
-_CHECK_ALL_LOCK = threading.Lock()
-
-
-@app.post("/api/accounts/{account_id}/check")
-def check_account_now(account_id: int, user=Depends(user_dep)):
-    """手动触发一次在线登录态校验。
-
-    平时识别只读本地 cookie 文件；点这个按钮才真启动一次无头浏览器到平台确认。
-    校验结果写回账号表并记审计。用后台线程跑，HTTP 立即返回，前端轮询刷新。
-    """
-    auth.require(user, "submitter")
-    row = db.one("SELECT * FROM accounts WHERE id = ?", (account_id,))
-    if not row:
-        raise HTTPException(status_code=404, detail="账号不存在")
-    platform, alias = row["platform"], row["alias"]
-    if not account_state.cookie_path(platform, alias).exists():
-        raise HTTPException(status_code=400, detail="本机还没有该账号的登录文件，请先登录")
-    with _CHECKING_LOCK:
-        if account_id in _CHECKING:
-            raise HTTPException(status_code=409, detail="该账号正在校验中，请稍候")
-        _CHECKING.add(account_id)
-
-    def worker() -> None:
-        try:
-            ok, detail = publisher.check_account(platform, alias)
-            db.execute(
-                "UPDATE accounts SET last_check_at=?, last_check_ok=? WHERE id=?",
-                (db.now(), 1 if ok else 0, account_id),
-            )
-            label = publisher.PLATFORM_LABEL.get(platform, platform)
-            db.audit("system", "在线校验登录态", f"{label}/{alias}",
-                     "有效" if ok else (detail or "无效")[:300])
-        except Exception:                                  # noqa: BLE001 校验线程不能拖垮服务
-            pass
-        finally:
-            with _CHECKING_LOCK:
-                _CHECKING.discard(account_id)
-
-    threading.Thread(target=worker, name=f"check-{account_id}", daemon=True).start()
-    db.audit(user["username"], "触发在线校验", f"{platform}/{alias}")
-    return {"ok": True}
-
-
-@app.post("/api/accounts/check-all")
-def check_all_now(user=Depends(user_dep)):
-    """对所有已有登录文件的账号逐个做一次在线校验。
-
-    和单个「在线校验」是同一种真校验（起无头浏览器 / biliup renew），只是
-    串行跑一遍全部账号。放后台线程里跑、HTTP 立即返回，前端轮询进度；
-    同一时刻只允许一轮，避免并发起来一堆浏览器。
-    """
-    auth.require(user, "submitter")
-    with _CHECK_ALL_LOCK:
-        if _CHECK_ALL_STATE["running"]:
-            return {"ok": True, "already": True}
-        _CHECK_ALL_STATE.update(running=True, done=False, total=0, finished=0,
-                                message="准备校验…", started=time.time())
-
-    def worker() -> None:
-        try:
-            rows = db.query("SELECT * FROM accounts WHERE enabled = 1 ORDER BY platform, id")
-            todo = [r for r in rows
-                    if account_state.cookie_path(r["platform"], r["alias"]).exists()]
-            with _CHECK_ALL_LOCK:
-                _CHECK_ALL_STATE["total"] = len(todo)
-            finished = 0
-            for row in todo:
-                if publisher._has_pending_publish():
-                    with _CHECK_ALL_LOCK:
-                        _CHECK_ALL_STATE["message"] = "有发布任务在排队，已暂停校验"
-                    break
-                platform, alias = row["platform"], row["alias"]
-                label = publisher.PLATFORM_LABEL.get(platform, platform)
-                with _CHECK_ALL_LOCK:
-                    _CHECK_ALL_STATE["message"] = (
-                        f"正在校验 {label}/{row['display_name'] or alias}…")
-                ok, detail = publisher.check_account(platform, alias)
-                db.execute(
-                    "UPDATE accounts SET last_check_at=?, last_check_ok=? WHERE id=?",
-                    (db.now(), 1 if ok else 0, row["id"]),
-                )
-                db.audit("system", "在线校验全部", f"{label}/{alias}",
-                         "有效" if ok else (detail or "无效")[:300])
-                finished += 1
-                with _CHECK_ALL_LOCK:
-                    _CHECK_ALL_STATE["finished"] = finished
-            with _CHECK_ALL_LOCK:
-                _CHECK_ALL_STATE["running"] = False
-                _CHECK_ALL_STATE["done"] = True
-                if not _CHECK_ALL_STATE["message"].startswith("有发布任务"):
-                    _CHECK_ALL_STATE["message"] = f"已完成，共校验 {finished} 个账号"
-        except Exception as exc:                       # noqa: BLE001 校验线程不能拖垮服务
-            with _CHECK_ALL_LOCK:
-                _CHECK_ALL_STATE.update(running=False, done=True,
-                                        message=f"校验异常：{exc}")
-
-    threading.Thread(target=worker, name="check-all", daemon=True).start()
-    db.audit(user["username"], "在线校验全部", "全部账号", "已发起")
-    return {"ok": True, "already": False}
-
-
-@app.get("/api/accounts/check-all-state")
-def check_all_state(user=Depends(user_dep)):
-    with _CHECK_ALL_LOCK:
-        return dict(_CHECK_ALL_STATE)
-
-
 @app.get("/api/tasks")
 def list_tasks(status: str = "", user=Depends(user_dep)):
     sql = ("SELECT t.*, (SELECT COUNT(*) FROM targets g WHERE g.task_id = t.id) AS target_count,"
@@ -513,6 +413,18 @@ def list_tasks(status: str = "", user=Depends(user_dep)):
         sql += " WHERE " + " AND ".join(where)
     sql += " ORDER BY t.id DESC LIMIT 200"
     return _rows(db.query(sql, params))
+
+
+@app.get("/api/attention")
+def attention(user=Depends(user_dep)):
+    """全局提醒：需要验证码的发布、以及需要扫码/二次验证的登录。前端据此显示横幅。"""
+    pubs = db.query(
+        "SELECT tg.id AS target_id, tg.task_id, tg.platform, tg.account,"
+        "       tk.title AS task_title, a.display_name AS account_name"
+        " FROM targets tg JOIN tasks tk ON tk.id = tg.task_id"
+        " LEFT JOIN accounts a ON a.platform = tg.platform AND a.alias = tg.account"
+        " WHERE tg.status = 'running' AND tg.needs_code = 1 ORDER BY tg.id")
+    return {"publish": [dict(r) for r in pubs], "login": login_flow.all_states()}
 
 
 @app.get("/api/tasks/{task_id}")
@@ -532,18 +444,17 @@ def get_task(task_id: int, user=Depends(user_dep)):
         acct = accounts.get(f"{target['platform']}/{target['account']}")
         if not acct:
             continue
-        login = account_state.describe(target["platform"], target["account"],
-                                       acct["last_check_ok"], acct["last_check_at"])
+        login = account_state.describe(target["platform"], target["account"])
         target["login"] = login
         if target["status"] == "failed" and any(
                 w in (target["error"] or "").lower() for w in login_words):
-            if login["state"] in ("ok", "unverified"):
+            if login["state"] == "ok":
                 # 本地识别说"有效"，但平台实际报了登录/授权错误 —— 这时候再甩
                 # "可以直接发布"就自相矛盾了。给出能落地处理的建议。
                 target["failure_hint"] = (
                     f"平台返回了登录/授权相关错误，但本地识别显示「{login['state_label']}」。"
                     "这通常说明账号虽已登录、却无法发布（例如未开通对应发布权限、被风控、需实名等）。"
-                    "请到账号页重新扫码登录，并点「在线校验」确认，再到平台后台核对账号能否正常发布。"
+                    "请到账号页重新扫码登录，再到平台后台核对账号能否正常发布。"
                 )
             else:
                 target["failure_hint"] = login["hint"]
@@ -591,8 +502,7 @@ async def create_task(
 
         # 提交前先做本地登录态识别：连 cookie 文件都没有的账号，发出去必然失败，
         # 直接拦住并把"该去哪登录"写清楚，比让任务跑完再报错省事
-        login = account_state.describe(platform, alias,
-                                       acct["last_check_ok"], acct["last_check_at"])
+        login = account_state.describe(platform, alias)
         if login["state"] in ("missing", "broken"):
             raise HTTPException(
                 status_code=400,
@@ -658,7 +568,7 @@ def retry(task_id: int, user=Depends(user_dep)):
         ("账号已删除或停用，已跳过重试；请先在账号页重新添加/启用该平台账号。", task_id),
     )
     db.execute(
-        "UPDATE targets SET status='pending', error='', output='', finished_at=NULL"
+        "UPDATE targets SET status='pending', error='', output='', finished_at=NULL, needs_code=0"
         " WHERE task_id=? AND status='failed'"
         "   AND EXISTS (SELECT 1 FROM accounts a"
         "       WHERE a.platform=targets.platform AND a.alias=targets.account AND a.enabled=1)",
@@ -670,6 +580,36 @@ def retry(task_id: int, user=Depends(user_dep)):
     publisher._refresh_task(task_id)
     db.audit(user["username"], "重试任务", f"任务#{task_id}")
     return {"ok": True}
+
+
+@app.post("/api/tasks/{task_id}/cancel")
+def cancel(task_id: int, user=Depends(user_dep)):
+    """取消发布：排队的直接标为已取消，执行中的结束其浏览器子进程。"""
+    auth.require(user, "submitter")
+    task = db.one("SELECT * FROM tasks WHERE id = ?", (task_id,))
+    if not task:
+        raise HTTPException(status_code=404, detail="任务不存在")
+
+    pending = db.query(
+        "SELECT id FROM targets WHERE task_id = ? AND status = 'pending'", (task_id,))
+
+    # 排队中的不可能再发出：直接结算为失败（已取消）。
+    db.execute(
+        "UPDATE targets SET status='failed', error=?, finished_at=? WHERE task_id=? AND status='pending'",
+        ("已取消发布", db.now(), task_id),
+    )
+    # 先结算排队、再抓执行中的，缩小「刚好被 worker 领走」的竞态窗口。
+    # 执行中的：标记取消并尽力结束其子进程树，worker 收尾时会写成「已取消发布」。
+    running = db.query(
+        "SELECT id FROM targets WHERE task_id = ? AND status = 'running'", (task_id,))
+    for row in running:
+        publisher.cancel_target(row["id"])
+
+    publisher._refresh_task(task_id)
+    db.audit(user["username"], "取消发布", f"任务#{task_id}",
+             f"取消排队 {len(pending)} 项，中断执行中 {len(running)} 项")
+    return {"ok": True, "cancelled_pending": len(pending),
+            "cancelling_running": len(running)}
 
 
 @app.post("/api/tasks/{task_id}/verify-code")
@@ -699,33 +639,20 @@ def submit_verify_code(task_id: int, payload: dict, user=Depends(user_dep)):
         platforms = [row["platform"]]
     for p in platforms:
         publisher.write_verify_code(code, p)
+    # 验证码已交到上游手里，熄灭提醒；上游若还要下一轮验证会再次置位。
+    db.execute("UPDATE targets SET needs_code=0 WHERE task_id=? AND status='running'", (task_id,))
     db.audit(user["username"], "提交验证码", f"任务#{task_id}",
              f"{row['platform']}/{row['account']} 已提交 {len(code)} 位验证码"
              + ("" if row["needs_code"] else "（提前提交，等待平台要求）"))
     return {"ok": True, "waiting": bool(row["needs_code"])}
 
 
-def _fmt_epoch(raw) -> str | None:
-    """epoch 秒转本地时间字符串；0/空返回 None。"""
-    try:
-        ts = float(raw)
-    except (TypeError, ValueError):
-        return None
-    if ts <= 0:
-        return None
-    return time.strftime("%Y-%m-%d %H:%M", time.localtime(ts))
-
-
 @app.get("/api/settings")
 def get_settings(user=Depends(user_dep)):
     return {
-        "headed": publisher.headed_enabled(),
+        "background_mode": db.get_setting("background_mode") != "0",
         "sms_wait_seconds": int(db.get_setting("sms_wait_seconds") or 240),
         "upload_wait_seconds": int(db.get_setting("upload_wait_seconds") or 300),
-        "auto_check_enabled": db.get_setting("auto_check_enabled") != "0",
-        "auto_check_hours": int(db.get_setting("auto_check_hours") or 24),
-        "auto_check_last_run": _fmt_epoch(db.get_setting("auto_check_last_run")),
-        "publish_paused": db.get_setting("publish_paused") == "1",
         "account_cooldown_minutes": int(db.get_setting("account_cooldown_minutes") or 15),
     }
 
@@ -733,8 +660,10 @@ def get_settings(user=Depends(user_dep)):
 @app.post("/api/settings")
 def update_settings(payload: dict, user=Depends(user_dep)):
     auth.require(user, "admin")
-    if "headed" in payload:
-        db.set_setting("headed", "1" if payload["headed"] else "0")
+    if "background_mode" in payload:
+        db.set_setting("background_mode", "1" if payload["background_mode"] else "0")
+    elif "headed" in payload:  # 兼容旧前端：headed = 非后台
+        db.set_setting("background_mode", "0" if payload["headed"] else "1")
     for key, label in (("sms_wait_seconds", "验证码等待"), ("upload_wait_seconds", "上传等待")):
         if key in payload:
             try:
@@ -742,16 +671,6 @@ def update_settings(payload: dict, user=Depends(user_dep)):
             except (TypeError, ValueError):
                 raise HTTPException(status_code=400, detail=f"{label}秒数必须是整数")
             db.set_setting(key, str(max(30, min(1800, seconds))))
-    if "auto_check_enabled" in payload:
-        db.set_setting("auto_check_enabled", "1" if payload["auto_check_enabled"] else "0")
-    if "auto_check_hours" in payload:
-        try:
-            hours = int(payload["auto_check_hours"])
-        except (TypeError, ValueError):
-            raise HTTPException(status_code=400, detail="自动检查间隔必须是整数小时")
-        db.set_setting("auto_check_hours", str(max(1, min(168, hours))))
-    if "publish_paused" in payload:
-        db.set_setting("publish_paused", "1" if payload["publish_paused"] else "0")
     if "account_cooldown_minutes" in payload:
         try:
             mins = int(payload["account_cooldown_minutes"])

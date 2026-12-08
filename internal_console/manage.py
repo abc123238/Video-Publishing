@@ -5,14 +5,14 @@
     python -m internal_console.manage passwd admin "NewPass!"
 
     python -m internal_console.manage accounts
-    python -m internal_console.manage addaccount douyin company_main "公司官方抖音" "市场部-张三"
+    python -m internal_console.manage addaccount douyin "公司官方抖音"
 """
 from __future__ import annotations
 
 import argparse
 import getpass
-import re
 import sys
+import uuid
 from pathlib import Path
 
 if __package__ in (None, ""):
@@ -46,9 +46,7 @@ def main() -> int:
     sub.add_parser("accounts", help="列出平台账号")
     p_acc = sub.add_parser("addaccount", help="新增平台账号")
     p_acc.add_argument("platform", choices=list(PLATFORM_LABEL))
-    p_acc.add_argument("alias", help="英文别名，如 company_main")
-    p_acc.add_argument("display_name", help="显示名，如 公司官方抖音")
-    p_acc.add_argument("owner", nargs="?", default="", help="负责人，可省略")
+    p_acc.add_argument("display_name", nargs="?", default="", help="显示名，可省略（默认 平台 #编号）")
     p_acc.add_argument("note", nargs="?", default="", help="备注，可省略")
 
     args = parser.parse_args()
@@ -63,24 +61,22 @@ def main() -> int:
             state = "可用" if r["last_check_ok"] == 1 else (
                 "已失效" if r["last_check_ok"] == 0 else "未检查")
             print(f"{PLATFORM_LABEL.get(r['platform'], r['platform']):<4} "
-                  f"{r['alias']:<16} {r['display_name'] or '-':<14} "
-                  f"{r['owner'] or '-':<12} {state}")
+                  f"#{r['id']:<4} {r['display_name'] or '-':<14} {state}")
         return 0
 
     if args.cmd == "addaccount":
-        if not re.fullmatch(r"[A-Za-z0-9_\-]{1,40}", args.alias):
-            print("别名只能用字母、数字、下划线、短横线", file=sys.stderr)
-            return 1
-        if db.one("SELECT id FROM accounts WHERE platform=? AND alias=?",
-                  (args.platform, args.alias)):
-            print("该平台下已存在同名账号", file=sys.stderr)
-            return 1
-        db.execute(
-            "INSERT INTO accounts (platform, alias, display_name, owner, note) VALUES (?,?,?,?,?)",
-            (args.platform, args.alias, args.display_name, args.owner, args.note),
+        # 账号唯一标识就是自增 id：先占位插入拿到 id，再把 id 写进 alias 作为本地登录文件名。
+        tmp_alias = "tmp_" + uuid.uuid4().hex[:12]
+        rowid = db.execute(
+            "INSERT INTO accounts (platform, alias, display_name, note) VALUES (?,?,?,?)",
+            (args.platform, tmp_alias, args.display_name, args.note),
         )
+        alias = str(rowid)
+        display_name = args.display_name or f"{PLATFORM_LABEL[args.platform]} #{rowid}"
+        db.execute("UPDATE accounts SET alias=?, display_name=? WHERE id=?",
+                   (alias, display_name, rowid))
         label = PLATFORM_LABEL[args.platform]
-        print(f"已添加 {label} 账号：{args.alias}（{args.display_name}）")
+        print(f"已添加 {label} 账号 #{rowid}：{display_name}")
         if args.platform == "bilibili":
             print("B站走 biliup 交互式登录，请在本机终端执行（会打印二维码）：")
         else:

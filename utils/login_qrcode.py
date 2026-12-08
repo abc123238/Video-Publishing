@@ -35,6 +35,16 @@ def remove_qrcode_file(qrcode_path: Path | None) -> bool:
     return False
 
 
+async def element_screenshot_data_url(locator) -> str:
+    """把二维码元素截图为 data URL。
+
+    用于 <img> 的 src 不是内联 data:image（相对地址/跨域被盗链/canvas 渲染）的场景：
+    直接截元素拿到真实可扫的像素，不依赖原图地址能否被前端加载，保证网页端一定能显示。
+    """
+    png = await locator.screenshot()
+    return "data:image/png;base64," + base64.b64encode(png).decode()
+
+
 def decode_qrcode_from_path(qrcode_path: Path) -> str | None:
     # Windows 下 cv2.imread 对中文路径不稳定，优先走 numpy+imdecode
     image = None

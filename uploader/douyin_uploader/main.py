@@ -2,9 +2,11 @@
 from datetime import datetime
 
 import asyncio
+import base64
 import inspect
 import os
 import sys
+import time
 from pathlib import Path
 
 from patchright.async_api import Page
@@ -174,41 +176,83 @@ async def douyin_setup(account_file, handle=False, return_detail=False, qrcode_c
     return result if return_detail else True
 
 
-async def _extract_douyin_qrcode_src(page: Page) -> str:
-    # 等 SPA 加载完成（不只等"扫码登录"文字，否则抖音慢加载时 30s 就超时）。
-    # 给 domcontentloaded 后足够时间让客户端 JS 注入登录卡。
+def _data_url_qr_decodable(data_url: str) -> bool:
+    """校验一个 data:image 确实是能扫出内容的二维码（排除占位图/加载图标）。"""
     try:
-        # 之前等满 15s networkidle 才能出码，明显偏慢；缩短到 4s，
-        # 后续对「扫码登录」文字/二维码元素的显式等待照样兜住慢加载。
-        await page.wait_for_load_state("networkidle", timeout=4000)
+        _, encoded = data_url.split(",", 1)
+        import cv2
+        import numpy as np
+        buf = np.frombuffer(base64.b64decode(encoded), dtype=np.uint8)
+        img = cv2.imdecode(buf, cv2.IMREAD_COLOR)
+        if img is None:
+            return False
+        content, _, _ = cv2.QRCodeDetector().detectAndDecode(img)
+        return bool(content)
     except Exception:
-        pass
-    scan_login_tab = page.get_by_text("扫码登录", exact=True).first
-    # attached 状态：DOM 里出现即可，不要求 visible/渲染完整，避免 race
-    await scan_login_tab.wait_for(state="attached", timeout=60000)
+        return False
 
-    # 新版抖音创作者中心 (single_tab + animate_qrcode_container) 不再用 aria-label="二维码"。
-    # 按优先级兜底多个 selector，至少一个能命中即可。
-    qrcode_selectors = [
-        'div#animate_qrcode_container img[src^="data:image"]',
-        'div[class*="animate_qrcode_container"] img[src^="data:image"]',
-        'div[class*="scan_qrcode_login_content"] img[src^="data:image"]',
-        'img[aria-label="二维码"]',
-    ]
+
+_DOUYIN_QR_JS = r"""
+() => {
+  const sels = [
+    'img[aria-label="二维码"]',
+    'div#animate_qrcode_container img[src^="data:image"]',
+    'div[class*="animate_qrcode_container"] img[src^="data:image"]',
+    'div[class*="scan_qrcode_login_content"] img[src^="data:image"]'
+  ];
+  const out = [];
+  for (const sel of sels) {
+    for (const el of document.querySelectorAll(sel)) {
+      const s = el.getAttribute('src');
+      if (s && s.indexOf('data:image') === 0) out.push(s);
+    }
+  }
+  return out;
+}
+"""
+
+
+async def _extract_douyin_qrcode_src(page: Page) -> str:
+    # 抖音登录页一直有心跳/轮询，networkidle 永远不会触发——原来在这里等 networkidle
+    # 每次都白等到超时（实测固定 4 秒起步）；而二维码其实在 domcontentloaded 后很短
+    # 时间内就已挂上（aria-label 与 animate_qrcode_container 两种选择器指向同一张可扫码）。
+    # 改为：不再等网络静默，直接用单次 JS evaluate 轮询所有候选 img，谁先出现
+    # "能解码的真实二维码"就返回。一次 evaluate 取代原来每轮 4 组 count/get_attribute 往返。
+    start = time.monotonic()
+    deadline = start + 20
+    clicked_tab = False
+    tested: set[str] = set()
     last_err: Exception | None = None
-    for sel in qrcode_selectors:
-        qrcode_img = page.locator(sel).first
+    while time.monotonic() < deadline:
         try:
-            await qrcode_img.wait_for(state="attached", timeout=10000)
+            srcs = await page.evaluate(_DOUYIN_QR_JS)
+            last_err = None
         except Exception as e:
+            srcs = []
             last_err = e
-            continue
-        src = await qrcode_img.get_attribute("src")
-        if src:
-            return src
-        last_err = RuntimeError(f"selector {sel} 命中但 src 为空")
+        for src in srcs or []:
+            if not src:
+                continue
+            # 优先要求能解码（排除加载占位图）；6 秒后仍未出可解码码时，退而接受
+            # 长度像真二维码（>2KB）的图，避免个别带 logo 的码解码失败导致一直等。
+            if src not in tested:
+                tested.add(src)
+                if _data_url_qr_decodable(src):
+                    return src
+            if time.monotonic() - start > 6 and len(src) > 2000:
+                return src
+        # 2 秒还没出码：兜底点一下「扫码登录」标签触发二维码区渲染（点一次即可）
+        if not clicked_tab and time.monotonic() - start > 2:
+            try:
+                tab = page.get_by_text("扫码登录", exact=True).first
+                if await tab.count() and await tab.is_visible():
+                    await tab.click(timeout=2000)
+            except Exception:
+                pass
+            clicked_tab = True
+        await asyncio.sleep(0.1)
 
-    raise RuntimeError(f"未获取到抖音登录二维码地址 (last_err={last_err})")
+    raise RuntimeError(f"未获取到抖音登录二维码地址（等待 20s 超时, last_err={last_err}）")
 
 
 async def _save_douyin_qrcode(page: Page, account_file: str, previous_qrcode_path: Path | None = None, qrcode_callback=None) -> dict:
@@ -216,6 +260,30 @@ async def _save_douyin_qrcode(page: Page, account_file: str, previous_qrcode_pat
     try:
         qrcode_src = await _extract_douyin_qrcode_src(page)
     except Exception as exc:
+        # 页面改版导致 <img src> 选择器失效时，直接截二维码容器，仍能给网页端一张可扫的图，
+        # 避免无头模式下永远显示「没有可用的二维码」。
+        for sel in (
+            'div#animate_qrcode_container',
+            'div[class*="animate_qrcode_container"]',
+            'div[class*="scan_qrcode_login_content"]',
+        ):
+            try:
+                box = page.locator(sel).first
+                if not await box.count() or not await box.is_visible():
+                    continue
+                png = await box.screenshot()
+                qrcode_path = build_login_qrcode_path(account_file)
+                qrcode_path.parent.mkdir(parents=True, exist_ok=True)
+                qrcode_path.write_bytes(png)
+                qrcode_info = {
+                    "image_path": str(qrcode_path),
+                    "image_data_url": "data:image/png;base64," + base64.b64encode(png).decode(),
+                }
+                douyin_logger.info(_msg("🖼️", "二维码元素选择器失效，已改用截图兜底"))
+                await _emit_qrcode_callback(qrcode_callback, qrcode_info)
+                return qrcode_info
+            except Exception:
+                continue
         douyin_logger.warning(_msg("😵", f"没定位到二维码元素（{str(exc)[:50]}）——请直接在弹出的浏览器里扫码，小人继续等登录跳转"))
         return {"image_path": "", "image_data_url": ""}
     qrcode_path = save_data_url_image(qrcode_src, build_login_qrcode_path(account_file))
@@ -263,30 +331,62 @@ async def _is_douyin_login_completed(page: Page) -> bool:
 async def _wait_for_douyin_login(page: Page, account_file: str, qrcode_info: dict, qrcode_callback=None, poll_interval: int = 3, max_checks: int = 100, status_callback=None) -> dict:
     qrcode_path = Path(qrcode_info["image_path"]) if qrcode_info.get("image_path") else None
     saw_2fa = False
+    qr_seen_visible = False   # 本轮循环是否真的见过二维码可见，防止首帧渲染竞态把 verify 误判
+    verify_suspect_since: float | None = None   # 本轮"怀疑二次验证"的起始时刻（用于宽限期）
+    verify_grace = 6.0        # 二维码消失后先给登录跳转留 ~6s，再判定是否真需要二次验证
     for _ in range(max_checks):
         if await _is_douyin_login_completed(page):
             douyin_logger.info(_msg("🥳", f"扫码成功，已经跳转到登录后页面: {page.url}"))
             return _build_login_result(True, "success", "抖音扫码登录成功", account_file, qrcode_info, page.url)
 
-        # 扫码后抖音常弹「短信/安全二次验证」。以前只在 URL 变化时检测、且只打日志，
-        # 网页端完全收不到提示，于是页面一直停在"请扫码"。这里改为按"验证码输入框可见"
-        # 判断（登录页自带的隐藏手机号框不会误触发），并回传状态给网页。
-        sms_input = page.locator('input[placeholder*="验证码"], input[type="tel"], input[placeholder*="短信"], input[placeholder*="手机号"]')
-        if await sms_input.count() > 0:
-            try:
-                sms_visible = await sms_input.first.is_visible()
-            except Exception:
-                sms_visible = False
+        # 扫码后抖音常弹「短信/安全二次验证」，此时要让网页提示用户到窗口里验证。
+        # 但注意：新版创作者中心的扫码登录页本身就常驻「手机号 + 验证码」两个输入框
+        # （实测 #normal-input 手机号、#button-input 验证码，且与二维码同时可见）。
+        # 若只看"输入框可见"就判为二次验证，会把每一次正常的扫码都误判成要人工介入，
+        # 无头模式下立刻中止并清空二维码，页面就变成"没有可用的二维码"。
+        # 真正的二次验证会先把二维码卡片换掉：二维码消失之后才出现验证码框。
+        # 因此要求"二维码已不可见 且 验证码输入框可见"才算 verify。
+        qr_container = page.locator(
+            'div#animate_qrcode_container, div[class*="animate_qrcode_container"], '
+            'div[class*="scan_qrcode_login_content"]')
+        qr_still_visible = False
+        try:
+            if await qr_container.count():
+                qr_still_visible = await qr_container.first.is_visible()
+        except Exception:
+            qr_still_visible = False
+        if qr_still_visible:
+            qr_seen_visible = True
+        # 只有"先前确实见过二维码、现在二维码消失、且验证码框可见"才怀疑是二次验证
+        if qr_seen_visible and not qr_still_visible:
+            sms_input = page.locator('input[placeholder*="验证码"], input[placeholder*="短信"]')
+            sms_visible = False
+            if await sms_input.count() > 0:
+                try:
+                    sms_visible = await sms_input.first.is_visible()
+                except Exception:
+                    sms_visible = False
             if sms_visible:
-                if not saw_2fa:
-                    douyin_logger.warning(_msg("⚠️", "检测到抖音短信/安全二次验证，请在弹出的浏览器中完成验证"))
-                    await _emit_status_callback(status_callback, {
-                        "state": "verify",
-                        "message": "抖音要求短信/安全验证：请在弹出的浏览器窗口里完成验证码，完成后会自动继续，无需重新扫码。",
-                    })
-                    saw_2fa = True
+                # 扫完码后抖音会先隐藏二维码、再跳转到登录后页面；而手机号登录面板的
+                # 验证码输入框（#button-input，placeholder 含「验证码」）始终可见，不能据此
+                # 立刻判定二次验证——否则每次正常扫码都被误判成"需人工介入"，无头模式下
+                # 清空二维码并切到可见窗口，正是"扫完码后又提示没有可用二维码/反复切换"的根因。
+                # 先给登录跳转一个宽限期（verify_grace 秒）：期间每轮开头都会复查是否已登录成功；
+                # 只有过了宽限期仍停在登录页、验证码框还在，才认定为真正的二次验证。
+                if verify_suspect_since is None:
+                    verify_suspect_since = time.monotonic()
+                if time.monotonic() - verify_suspect_since >= verify_grace:
+                    if not saw_2fa:
+                        douyin_logger.warning(_msg("⚠️", "检测到抖音短信/安全二次验证，请在弹出的浏览器中完成验证"))
+                        await _emit_status_callback(status_callback, {
+                            "state": "verify",
+                            "message": "抖音要求短信/安全验证：请在弹出的浏览器窗口里完成验证码，完成后会自动继续，无需重新扫码。",
+                        })
+                        saw_2fa = True
                 await asyncio.sleep(poll_interval)
                 continue
+        # 走到这里说明二维码仍在、或验证码框已消失 → 撤销"二次验证"怀疑
+        verify_suspect_since = None
 
         expired_box = page.get_by_text("二维码失效", exact=True).locator("..").first
         if await expired_box.count() and await expired_box.is_visible():
@@ -324,7 +424,9 @@ async def douyin_cookie_gen(
         try:
             page = await context.new_page()
             await _emit_status_callback(status_callback, {"state": "loading", "message": "浏览器已打开，正在加载抖音登录页并获取二维码…"})
-            await page.goto("https://creator.douyin.com/")
+            # 只等 domcontentloaded（页面有心跳/轮询，等 load/networkidle 只会白等）；
+            # 二维码就绪由下面的 _save_douyin_qrcode 竞速等待兜住。
+            await page.goto("https://creator.douyin.com/", wait_until="domcontentloaded")
             qrcode_info = await _save_douyin_qrcode(page, account_file, qrcode_callback=qrcode_callback)
             qrcode_path = Path(qrcode_info["image_path"]) if qrcode_info.get("image_path") else None
             if not qrcode_info.get("image_data_url"):

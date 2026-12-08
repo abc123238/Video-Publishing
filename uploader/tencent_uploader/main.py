@@ -5,6 +5,7 @@ import asyncio
 import base64
 import inspect
 import os
+import re
 import time
 from datetime import datetime
 from pathlib import Path
@@ -87,7 +88,9 @@ def _build_launch_kwargs(headless: bool) -> dict:
     if LOCAL_CHROME_PATH:
         launch_kwargs["executable_path"] = LOCAL_CHROME_PATH
     else:
-        launch_kwargs["channel"] = "chrome"
+        # 用 Playwright 自带 chromium（channel="chromium"），不要求本机装 Google Chrome，
+        # 与抖音/小红书/快手保持一致，便于无 Chrome 的机器直接扫码登录。
+        launch_kwargs["channel"] = "chromium"
     return launch_kwargs
 
 
@@ -213,6 +216,12 @@ async def _extract_tencent_qrcode_src(page: Page) -> str:
                 body = await resp.body()
                 content_type = resp.headers.get("content-type", "image/png").split(";")[0]
                 return f"data:{content_type};base64,{base64.b64encode(body).decode()}"
+            # 下载失败（防盗链/跨域）时直接截这个二维码元素，仍然拿得到可扫的图
+            from utils.login_qrcode import element_screenshot_data_url
+            try:
+                return await element_screenshot_data_url(qr_img)
+            except Exception:
+                pass
         except Exception:
             continue
 
@@ -232,6 +241,15 @@ async def _extract_tencent_qrcode_src(page: Page) -> str:
                 return src
         except Exception:
             continue
+
+    # 最后兜底：页面上任意可见的 img.qrcode 直接截图，避免选择器/接口都失效时无图可用
+    try:
+        from utils.login_qrcode import element_screenshot_data_url
+        any_qr = page.locator("img.qrcode").first
+        if await any_qr.count() and await any_qr.is_visible():
+            return await element_screenshot_data_url(any_qr)
+    except Exception:
+        pass
 
     raise RuntimeError("未获取到视频号登录二维码地址")
 
@@ -820,10 +838,13 @@ class TencentBaseUploader(BaseVideoUploader):
                 pass
 
     async def apply_original_statement(self, page: Page) -> None:
-        # 视频号「视频标注」下拉：本项目成片经 AI 处理（TTS 配音、AI 字幕、AI 前贴片），
-        # 依平台合规要求如实选「含AI生成内容」（与「内容为转载」等并列，选定即可、无需填写来源）。
-        # 注意：这与上方独立的「声明原创」复选框是两个不同字段，本项目走 AI 标注、不勾原创声明。
-        label_text = getattr(self, "content_label", None) or "含AI生成内容"
+        # 视频号「视频标注」下拉默认不作选择：多数素材是实拍/常规剪辑，若选「含AI生成内容」
+        # 会给成片打上「AI 生成」标记，反而不符实际、也让发布结果看起来像 AI 生成。因此只有在
+        # 调用方**显式**传入 content_label 时才按需选择，默认保持平台默认（不标注 AI）。
+        label_text = getattr(self, "content_label", None)
+        if not label_text:
+            tencent_logger.info(_msg("🧾", "未指定视频标注，按平台默认（不标注 AI 生成）继续发布"))
+            return
         try:
             entry = page.get_by_text("选择视频标注", exact=True).first
             if not await entry.count():
@@ -838,6 +859,161 @@ class TencentBaseUploader(BaseVideoUploader):
             tencent_logger.success(_msg("🏷️", f"视频标注已选择：{label_text}"))
         except Exception as exc:
             tencent_logger.warning(_msg("😵", f"设置视频标注「{label_text}」失败，跳过继续发布：{exc}"))
+
+    async def apply_original_claim(self, page: Page) -> None:
+        """勾选「原创声明」开关。
+
+        视频号的原创声明是发表页（短标题下方）的一个开关，**只有具备原创能力的账号
+        才会渲染**；不具备时页面上根本没有这个控件。所以策略是「有就勾上、没有就跳过」，
+        绝不因为找不到而中断发布。
+
+        勾选后平台可能弹出「原创类型 + 协议」确认框，这里一并处理；处理不掉也不会
+        把弹窗留在页面上（尝试取消/关闭），避免挡住后续的发表。
+        """
+        def _is_original_label(t: str) -> bool:
+            t = (t or "").strip()
+            if not t or "原创保护记录" in t:
+                return False
+            return ("声明原创" in t) or ("原创声明" in t) or (t == "原创")
+
+        try:
+            control = None
+            # 从最精确到最宽松逐个尝试，取第一个"可见且文案对得上"的元素
+            candidates = [
+                page.locator(".weui-desktop-form__check-content").filter(
+                    has_text=re.compile("声明原创|原创声明|^原创$")),
+                page.get_by_role("checkbox", name=re.compile("原创")),
+                page.get_by_role("switch", name=re.compile("原创")),
+                page.get_by_text("声明原创", exact=True),
+                page.get_by_text("原创声明", exact=True),
+            ]
+            for loc in candidates:
+                try:
+                    cnt = await loc.count()
+                except Exception:
+                    continue
+                for i in range(cnt):
+                    el = loc.nth(i)
+                    try:
+                        if not await el.is_visible():
+                            continue
+                        txt = (await el.inner_text()).strip()
+                    except Exception:
+                        continue
+                    if not _is_original_label(txt):
+                        continue
+                    control = el
+                    break
+                if control is not None:
+                    break
+
+            if control is None:
+                tencent_logger.info(_msg("🧾", "当前账号发表页无「原创」声明开关，跳过原创勾选"))
+                return
+
+            # 已开启就别再点（避免把开点成关）。向上找最近几层里的 checkbox/开关状态。
+            already_on = False
+            try:
+                already_on = bool(await control.evaluate(
+                    """e => {
+                        let n = e;
+                        for (let i = 0; i < 4 && n; i++, n = n.parentElement) {
+                            const cb = n.querySelector && n.querySelector('input[type=checkbox]');
+                            if (cb && cb.checked) return true;
+                            const ac = n.getAttribute && n.getAttribute('aria-checked');
+                            if (ac === 'true') return true;
+                            const cls = String((n.className && n.className.baseVal !== undefined)
+                                ? n.className.baseVal : n.className || '');
+                            if (/checked|switch-on|is-on|is-checked/.test(cls)) return true;
+                        }
+                        return false;
+                    }"""
+                ))
+            except Exception:
+                already_on = False
+
+            if already_on:
+                tencent_logger.info(_msg("🧾", "「原创声明」已是开启状态，跳过"))
+                return
+
+            await control.click(timeout=5000)
+            await page.wait_for_timeout(900)
+            tencent_logger.success(_msg("🏷️", "已勾选「原创声明」"))
+
+            await self._confirm_original_dialog(page)
+        except Exception as exc:
+            tencent_logger.warning(_msg("😵", f"勾选「原创声明」失败，跳过继续发布：{exc}"))
+
+    async def _confirm_original_dialog(self, page: Page) -> None:
+        """勾选原创后若弹出「原创类型 + 协议」确认框，尽量选好类型、同意协议并确认。"""
+        dialog = page.locator(
+            '.weui-desktop-dialog:visible, [role="dialog"]:visible, .ant-modal:visible'
+        ).filter(has_text=re.compile("原创"))
+
+        async def dialog_visible() -> bool:
+            try:
+                return await dialog.count() > 0 and await dialog.first.is_visible()
+            except Exception:
+                return False
+
+        # 给弹窗一点出现时间
+        for _ in range(6):
+            if await dialog_visible():
+                break
+            await page.wait_for_timeout(500)
+        if not await dialog_visible():
+            return  # 没有弹窗，勾一下就完事
+
+        scope = dialog.first
+        try:
+            # 1) 选一个原创类型（多数情况下是单选，默认首个即可）
+            radios = scope.locator(
+                'input[type=radio], .weui-desktop-form__check-content, [role=radio]')
+            for i in range(await radios.count()):
+                try:
+                    if await radios.nth(i).is_visible():
+                        await radios.nth(i).click(timeout=3000)
+                        await page.wait_for_timeout(300)
+                        break
+                except Exception:
+                    continue
+            # 2) 勾选协议（若有单独的协议复选框）
+            agree = scope.locator(
+                'input[type=checkbox], .weui-desktop-form__check-content').filter(
+                has_text=re.compile("协议|同意"))
+            if await agree.count():
+                try:
+                    await agree.first.click(timeout=3000)
+                    await page.wait_for_timeout(300)
+                except Exception:
+                    pass
+            # 3) 点确认按钮
+            confirm = scope.locator('button').filter(
+                has_text=re.compile("声明原创|确认声明|同意并声明|确认|确定"))
+            if await confirm.count():
+                await confirm.first.click(timeout=4000)
+                await page.wait_for_timeout(600)
+                tencent_logger.success(_msg("🏷️", "已在弹窗中确认原创声明"))
+                return
+        except Exception as exc:
+            tencent_logger.warning(_msg("😵", f"原创声明确认弹窗处理异常：{exc}"))
+
+        # 兜底：仍然可见就关掉，避免弹窗挡住发表
+        if await dialog_visible():
+            for sel in ('.weui-desktop-dialog__close-btn', '[aria-label="关闭"]'):
+                try:
+                    closeb = scope.locator(sel).first
+                    if await closeb.count() and await closeb.is_visible():
+                        await closeb.click(timeout=2000)
+                        await page.wait_for_timeout(400)
+                        break
+                except Exception:
+                    continue
+            else:
+                try:
+                    await page.keyboard.press("Escape")
+                except Exception:
+                    pass
 
     async def wait_for_upload_complete(
         self, page: Page, timeout_seconds: int = 3600, max_retries: int = 3
@@ -1229,6 +1405,8 @@ class TencentVideo(TencentBaseUploader):
                 await self.set_schedule_time_tencent(page, self.publish_date)
 
             await self.set_short_title(page, self.title, self.short_title)
+            # 原创声明开关就在短标题下方；仅部分账号具备该能力，有则勾选、无则跳过
+            await self.apply_original_claim(page)
             await self.submit_publish(page)
 
             await context.storage_state(path=self.account_file)

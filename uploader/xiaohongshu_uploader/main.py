@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import inspect
 import os
 from datetime import datetime
@@ -160,9 +161,13 @@ async def _save_xhs_qrcode(
 
     if qrcode_src.startswith("data:image/"):
         save_data_url_image(qrcode_src, qrcode_path)
+        image_data_url = qrcode_src
     else:
+        # src 是相对/跨域地址时，前端 <img> 加载不出来（显示空白）；直接截元素，
+        # 回传真实 data URL，保证网页端一定能扫。
         qrcode_path.parent.mkdir(parents=True, exist_ok=True)
-        await qrcode_img.screenshot(path=str(qrcode_path))
+        png = await qrcode_img.screenshot(path=str(qrcode_path))
+        image_data_url = "data:image/png;base64," + base64.b64encode(png).decode()
 
     if previous_qrcode_path and previous_qrcode_path != qrcode_path:
         if remove_qrcode_file(previous_qrcode_path):
@@ -177,7 +182,7 @@ async def _save_xhs_qrcode(
 
     qrcode_info = {
         "image_path": str(qrcode_path),
-        "image_data_url": qrcode_src,
+        "image_data_url": image_data_url,
     }
     await _emit_qrcode_callback(qrcode_callback, qrcode_info)
     return qrcode_info

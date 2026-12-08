@@ -4,7 +4,7 @@
     .venv\\Scripts\\python.exe -X utf8 internal_console\\deploy\\prepare.py
 
 体检会逐项检查换机器运行所需的东西，并打印「还差什么 / 怎么补」。
-启动入口只有 internal_console 目录下的 .bat，不在桌面生成任何东西。
+便携包用「启动工作台.exe」，开发机用 internal_console 目录下的脚本，不在桌面生成任何东西。
 """
 from __future__ import annotations
 
@@ -62,6 +62,15 @@ def inspect() -> list[str]:
     check("运行环境" if IS_PORTABLE else "虚拟环境", VENV_PY.exists(),
           str(VENV_PY) if VENV_PY.exists() else "缺失",
           "便携包缺少 runtime\\python；开发机请 uv venv --python 3.12 && uv pip install -e .")
+
+    if IS_PORTABLE:
+        exe_launch = ROOT / "启动工作台.exe"
+        exe_stop = ROOT / "停止工作台.exe"
+        have_exe = exe_launch.exists() and exe_stop.exists()
+        check("原生启动器", have_exe,
+              "启动工作台.exe / 停止工作台.exe" if have_exe
+              else "缺少原生 exe（构建时可能没装 gcc）",
+              "重新构建便携包；或改用「启动工作台.vbs」启动")
 
     if VENV_PY.exists():
         r = subprocess.run(
@@ -138,7 +147,8 @@ def main() -> None:
         for i, t in enumerate(dict.fromkeys(todos), 1):
             print(f"  {i}. {t}")
     elif IS_PORTABLE:
-        print("\n全部就绪：双击「启动工作台.vbs」即可（免登录、仅本机 127.0.0.1）。")
+        print("\n全部就绪：双击「启动工作台.exe」即可（免登录、仅本机 127.0.0.1）。"
+              "若被安全软件拦截，改用「启动工作台.vbs」。")
     else:
         print("\n全部就绪：服务随 Windows 登录自动在后台运行，浏览器打开 http://127.0.0.1:8770")
         print("自启项在 Windows「启动」文件夹：视频发布工作台.vbs（源文件 internal_console\\service.vbs）")

@@ -23,9 +23,9 @@ ROOT = Path(__file__).resolve().parent.parent
 PY = Path(os.environ["SAU_PYTHON"]) if os.environ.get("SAU_PYTHON") \
     else ROOT / ".venv" / "Scripts" / "python.exe"
 LOG = ROOT / "internal_console" / "data" / "server.log"
-# 默认监听所有网卡，供同一办公室的局域网直连（登录模式，同事用账号登录）。
-# 只想本机使用时可设环境变量 SAU_HOST=127.0.0.1 收回到回环地址。
-HOST = os.environ.get("SAU_HOST", "0.0.0.0").strip()
+# 个人单机版没有登录鉴权，只监听回环地址，仅本机浏览器可访问。
+# run.py 还会再做一次强制收回，双重保险，避免被环境变量误改成对局域网开放。
+HOST = os.environ.get("SAU_HOST", "127.0.0.1").strip()
 PORT = int(os.environ.get("SAU_PORT", "8770"))
 CHECK_SECONDS = 5
 

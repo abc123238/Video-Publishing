@@ -19,7 +19,12 @@ from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, Upload
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
-from . import account_state, auth, db, login_flow, publisher
+from . import account_state, auth, db, failure, login_flow, publisher
+from utils.browser_temp import ensure_browser_temp
+
+# 必须在任何浏览器动作之前执行：机器上 %TEMP% 不可建目录时，Playwright 会在
+# mkdtemp 阶段直接 EPERM，导致所有平台的扫码登录/发布都起不来。
+ensure_browser_temp()
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 VIDEO_EXTS = {".mp4", ".mov", ".m4v", ".avi", ".mkv", ".flv", ".webm"}
@@ -30,6 +35,8 @@ PLATFORMS = {
     "kuaishou": "快手",
     "xiaohongshu": "小红书",
     "bilibili": "B站",
+    "toutiao": "今日头条",
+    "weibo": "微博",
 }
 
 # 各平台的规则差异放在服务端，前端只负责展示，避免两边各写一套提示
@@ -58,6 +65,17 @@ PLATFORM_INFO = {
         "label": "B站", "title_limit": 80, "cover": "1146×717（16:10 横版）",
         "tip": "标题最多 80 字；必须选投稿分区（tid），投错分区会被限流；"
                "封面走 --thumbnail，建议 16:10 横版。",
+    },
+    "toutiao": {
+        "label": "今日头条", "title_limit": 30, "cover": "1280×720（16:9 横版）",
+        "tip": "标题 2–30 字，超出会被截断；简介 400 字内。"
+               "发布页的「同步到抖音」会被自动关闭，避免和本工作台的抖音任务重复发布。",
+    },
+    "weibo": {
+        "label": "微博", "title_limit": 30, "cover": "1280×720（16:9 横版，<5MB）",
+        "tip": "标题最多 30 字；微博后台把封面设为必填，没上传封面时会自动用视频首帧截一张 "
+               "16:9 图顶上，不必每次单独准备。"
+               "视频播放需要有视频权限的认证账号，普通账号可能看不到播放量。",
     },
 }
 SCHEDULE_RE = re.compile(r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$")
@@ -251,9 +269,10 @@ def _env_info() -> dict:
 def meta(user=Depends(user_dep)):
     accounts = account_state.enrich(db.query(
         "SELECT * FROM accounts WHERE enabled = 1 ORDER BY platform, alias"))
+    info = {p: {**v, "title_min": failure.TITLE_MIN.get(p, 1)} for p, v in PLATFORM_INFO.items()}
     return {
         "platforms": PLATFORMS,
-        "platform_info": PLATFORM_INFO,
+        "platform_info": info,
         "accounts": accounts,
         "roles": auth.ROLES,
         "permissions": {
@@ -435,33 +454,76 @@ def get_task(task_id: int, user=Depends(user_dep)):
     targets = [dict(r) for r in
                db.query("SELECT * FROM targets WHERE task_id = ? ORDER BY id", (task_id,))]
 
-    # 发布失败时顺手给出该账号当前的登录态，页面就能直接提示"去重新登录"，
-    # 而不是让人对着一串 cookie 报错猜
+    # 失败归因：按落库的 error_kind 决定提示什么。旧数据没有 error_kind，
+    # 就现场按错误文本归类一次，避免把本地校验错误也归到登录态上。
     accounts = {f"{r['platform']}/{r['alias']}": r
                 for r in db.query("SELECT * FROM accounts")}
-    login_words = ("cookie", "登录", "login", "未授权", "失效", "invalid", "expired")
     for target in targets:
         acct = accounts.get(f"{target['platform']}/{target['account']}")
         if not acct:
             continue
         login = account_state.describe(target["platform"], target["account"])
         target["login"] = login
-        if target["status"] == "failed" and any(
-                w in (target["error"] or "").lower() for w in login_words):
-            if login["state"] == "ok":
-                # 本地识别说"有效"，但平台实际报了登录/授权错误 —— 这时候再甩
-                # "可以直接发布"就自相矛盾了。给出能落地处理的建议。
-                target["failure_hint"] = (
-                    f"平台返回了登录/授权相关错误，但本地识别显示「{login['state_label']}」。"
-                    "这通常说明账号虽已登录、却无法发布（例如未开通对应发布权限、被风控、需实名等）。"
-                    "请到账号页重新扫码登录，再到平台后台核对账号能否正常发布。"
-                )
-            else:
-                target["failure_hint"] = login["hint"]
+        target["title_min"] = failure.TITLE_MIN.get(target["platform"], 1)
+        target["title_limit"] = PLATFORM_INFO.get(target["platform"], {}).get("title_limit")
+        if target["status"] != "failed":
+            continue
+        if (target["error"] or "").strip() == "已取消发布":
+            target["error_kind"] = "cancelled"
+            target["failure_label"] = "已取消"
+            target["failure_hint"] = "这条是你手动取消的，不是平台报错。需要的话可以改文案重发。"
+            target["can_edit_retry"] = True
+            continue
+        kind = target.get("error_kind") or failure.classify(
+            target["platform"], target["error"] or "")["kind"]
+        target["error_kind"] = kind
+        target["failure_label"], target["failure_hint"] = _failure_text(
+            kind, login, target["error"] or "")
+        # 只有标题/文案类校验失败才给「改文案重发」；封面、权限、超时等问题改文案没用
+        target["can_edit_retry"] = failure.copy_editable(
+            kind, target["error"] or "")
+
+    # 排队中的目标：告诉用户「为什么还没开始」。刚失败过的账号会被冷却拦住，
+    # 以前只显示「排队中」，点了重试看到没动静会以为按钮坏了。
+    for target in targets:
+        target["cooldown_until"] = None
+        if target["status"] == "pending" and not target.get("retry_now"):
+            target["cooldown_until"] = publisher.cooldown_until(
+                target["platform"], target["account"])
 
     data = dict(task)
     data["targets"] = targets
     return data
+
+
+# 失败类型 → 面向用户的一句话。只有 login 才提重新扫码。
+def _failure_text(kind: str, login: dict, error: str = "") -> tuple[str, str]:
+    if kind == "login":
+        if login["state"] == "ok":
+            return ("登录/授权被平台拒绝",
+                    f"平台明确返回了登录或授权错误，但本地凭证看起来仍有效（{login['state_label']}）。"
+                    "常见原因：发布权限未开通、需实名、账号被风控、或同一账号在别处重新登录把会话顶掉了。"
+                    "先到账号页重新扫码，再核对平台后台能否手动发布。")
+        return ("登录已失效", login["hint"])
+    if kind == "validation":
+        reason = failure.pick_cause(error, 160)
+        if "封面" in reason:
+            return ("缺封面（已支持自动截取）",
+                    "微博后台把封面设为必填。现在重发时会自动用视频首帧截一张 16:9 封面顶上，"
+                    "直接点「改文案重发」即可；想要特定封面就在提交页单独上传一张。")
+        tail = "改好文案后点「改文案重发」即可，视频不用重新上传。"
+        return ("内容不符合平台要求", f"{reason}。{tail}" if reason else tail)
+    if kind == "risk":
+        return ("被平台风控拦截", "已自动停止，避免加重处罚。建议隔几小时、换网络环境再发，并核对账号是否有违规通知。")
+    if kind == "upload":
+        return ("上传阶段卡住", "视频一直在上传但没完成，通常是页面被弹回首页或网络中断。重试一次通常就能过。")
+    if kind == "sms":
+        return ("等验证码超时", "平台要求短信验证码，超时没提交。重试后在任务详情页把验证码填进去。")
+    if kind == "timeout":
+        return ("执行超时", "浏览器卡住超过上限。重试，或临时切到可见窗口运行观察卡在哪一步。")
+    if kind == "transcode":
+        return ("视频预处理失败", "源文件读不出来或转码失败，换一个视频文件再试。")
+    return ("失败", "按下方报错定位；重试一次仍不行再查完整日志。")
 
 
 @app.post("/api/tasks")
@@ -509,10 +571,27 @@ async def create_task(
                 detail=f"{PLATFORMS[platform]}账号 {alias} 还不能发布：{login['hint']}",
             )
         target_title = str(spec.get("title", "")).strip() or title
+        # 标题留空就回退成任务名称，于是「任务名很长」会原样变成平台标题被截断。
+        # 提交时就按各平台上限拦住，别等发出去才发现少了半句。
+        limit = PLATFORM_INFO.get(platform, {}).get("title_limit")
+        if limit and len(target_title) > int(limit):
+            raise HTTPException(
+                status_code=400,
+                detail=f"{PLATFORMS[platform]} 标题最多 {limit} 字，当前 {len(target_title)} 字"
+                       f"（标题留空时直接用任务名称）。请在该平台卡片里单独填一个更短的标题",
+            )
         target_desc = str(spec.get("desc", "")).strip() or shared_body
         schedule = str(spec.get("schedule", "")).strip() or None
         if schedule and not SCHEDULE_RE.match(schedule):
             raise HTTPException(status_code=400, detail=f"{PLATFORMS[platform]} 的定时时间需为 YYYY-MM-DD HH:MM")
+        # 微博的 CLI 没有 --schedule，传过去会 unrecognized arguments 直接失败，
+        # 所以在这里就拦住并说清楚，而不是等浏览器白跑一圈才报错。
+        if schedule and platform not in publisher.SCHEDULE_PLATFORMS:
+            raise HTTPException(
+                status_code=400,
+                detail=f"{PLATFORMS[platform]} 不支持定时发布，请清空该平台的定时时间"
+                       f"（支持定时的有：抖音、视频号、快手、小红书、B站、今日头条）",
+            )
         tags = ",".join(t.strip().lstrip("#") for t in str(spec.get("tags", "")).replace("，", ",").split(",") if t.strip())
 
         # B 站投稿必须带分区 id，缺了上游会直接报错，这里提前拦住
@@ -550,8 +629,23 @@ async def create_task(
     return {"ok": True, "task_id": task_id}
 
 
+def _drop_unsupported_schedule(task_id: int) -> None:
+    """历史任务里给微博填过定时时间的，重发前把定时清掉。
+
+    这两个平台的 CLI 没有 --schedule，不清就会一路 unrecognized arguments 失败；
+    以前每次重试都白跑一遍浏览器，把它们改成「立即发布」反而能发出去。
+    """
+    marks = ",".join("?" * len(publisher.SCHEDULE_PLATFORMS))
+    db.execute(
+        f"UPDATE targets SET schedule=NULL WHERE task_id=? AND schedule IS NOT NULL"
+        f" AND platform NOT IN ({marks})",
+        (task_id, *sorted(publisher.SCHEDULE_PLATFORMS)),
+    )
+
+
 @app.post("/api/tasks/{task_id}/retry")
 def retry(task_id: int, user=Depends(user_dep)):
+    """整单重试：把失败的目标重新排队。"""
     auth.require(user, "submitter")
     task = db.one("SELECT * FROM tasks WHERE id = ?", (task_id,))
     if not task:
@@ -574,12 +668,58 @@ def retry(task_id: int, user=Depends(user_dep)):
         "       WHERE a.platform=targets.platform AND a.alias=targets.account AND a.enabled=1)",
         (task_id,),
     )
+    _drop_unsupported_schedule(task_id)
     db.execute("UPDATE tasks SET status='queued' WHERE id=?", (task_id,))
     # 若重排后没有任何待发目标（全被跳过或本就已成功），立即结算任务状态，
     # 避免任务停在 running/queued 等一个永远不会来的发布。
     publisher._refresh_task(task_id)
     db.audit(user["username"], "重试任务", f"任务#{task_id}")
     return {"ok": True}
+
+
+@app.post("/api/tasks/{task_id}/targets/{target_id}/retry")
+def retry_target(task_id: int, target_id: int, payload: dict | None = None,
+                 user=Depends(user_dep)):
+    """改文案后单条重发：只重排这一个平台，不动同任务里已成功的其他平台。
+
+    失败后最省事的路是「标题改两个字再发一次」，而不是整单重提重新上传视频。
+    """
+    auth.require(user, "submitter")
+    row = db.one("SELECT * FROM targets WHERE id = ? AND task_id = ?", (target_id, task_id))
+    if not row:
+        raise HTTPException(status_code=404, detail="发布项不存在")
+    if row["status"] == "running":
+        raise HTTPException(status_code=409, detail="这一项正在发布中，等它结束再操作")
+
+    payload = payload or {}
+    title = str(payload.get("title", row["title"]) or "").strip()
+    description = str(payload.get("description", row["description"]) or "")
+    tags = str(payload.get("tags", row["tags"]) or "").strip()
+
+    platform = row["platform"]
+    info = PLATFORM_INFO.get(platform, {})
+    problem = failure.title_problem(platform, title, info.get("title_limit"))
+    if problem:
+        raise HTTPException(status_code=400, detail=f"{problem}，请改好再重发")
+
+    acct = db.one("SELECT * FROM accounts WHERE platform = ? AND alias = ? AND enabled = 1",
+                  (platform, row["account"]))
+    if not acct:
+        raise HTTPException(status_code=400, detail="该账号已删除或停用，请先在账号页恢复")
+
+    db.execute(
+        "UPDATE targets SET title=?, description=?, tags=?, status='pending', error='',"
+        " error_kind='', output='', needs_code=0, finished_at=NULL, started_at=NULL,"
+        " retry_now=1 WHERE id=?",
+        (title, description, tags, target_id),
+    )
+    _drop_unsupported_schedule(task_id)
+    db.execute("UPDATE tasks SET status='queued' WHERE id=?", (task_id,))
+    publisher._refresh_task(task_id)
+    db.audit(user["username"], "改文案重发", f"任务#{task_id}",
+             f"{PLATFORM_INFO.get(platform, {}).get('label', platform)}/{row['account']}："
+             f"标题「{title}」")
+    return {"ok": True, "title": title}
 
 
 @app.post("/api/tasks/{task_id}/cancel")

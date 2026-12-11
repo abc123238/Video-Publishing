@@ -213,4 +213,16 @@ videoFile
 
 # 便携包构建产物
 /dist/
-/视频发布工作台.zip
+/*.zip
+/视频发布工作台*.zip
+
+# 发布日志与各平台账号活动痕迹（严禁外传）
+/logs/
+/ks_debug/
+
+# WorkBuddy/Claude 本地会话数据与临时勘察脚本
+/.claude/
+/_probe_*.py
+
+# 某 Windows 工具误生成的 8 字节随机名垃圾文件（内容为 'blat'）已归入 /_blat_junk/
+/_blat_junk/

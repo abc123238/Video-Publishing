@@ -222,7 +222,7 @@ async def _attempt(platform: str, alias: str, account_file: str, account_id: int
     elif platform == "tencent":
         from uploader.tencent_uploader.main import tencent_setup
         coro = tencent_setup(account_file, handle=True, return_detail=True,
-                             qrcode_callback=on_qrcode, headless=not visible)
+                             qrcode_callback=on_qrcode, headless=not visible, force_login=True)
     elif platform == "kuaishou":
         from uploader.ks_uploader.main import ks_setup
         coro = ks_setup(account_file, handle=True, return_detail=True,
@@ -234,6 +234,15 @@ async def _attempt(platform: str, alias: str, account_file: str, account_id: int
     elif platform == "bilibili":
         # B站不走浏览器，直接调 TV 扫码接口，无需窗口
         coro = _bili_login(account_file, on_qrcode)
+    elif platform == "toutiao":
+        from uploader.toutiao_uploader.main import toutiao_setup
+        # force_login：用户点的是「扫码登录」，不要再花 5~8 秒先探一次旧 cookie
+        coro = toutiao_setup(account_file, handle=True, return_detail=True,
+                             qrcode_callback=on_qrcode, headless=not visible, force_login=True)
+    elif platform == "weibo":
+        from uploader.weibo_uploader.main import weibo_setup
+        coro = weibo_setup(account_file, handle=True, return_detail=True,
+                           qrcode_callback=on_qrcode, headless=not visible, force_login=True)
     else:
         raise RuntimeError(
             f"{platform} 不支持网页扫码登录，请在本机终端执行 sau {platform} login --account {alias}"

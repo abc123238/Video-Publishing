@@ -35,7 +35,8 @@ VENV_PY = _interpreter()
 IS_PORTABLE = (ROOT / "runtime" / "python" / "python.exe").exists() or bool(os.environ.get("SAU_PYTHON"))
 DATA = ROOT / "internal_console" / "data"
 COOKIES = ROOT / "cookies"
-PLATFORMS = ["douyin", "tencent", "kuaishou", "xiaohongshu", "bilibili"]
+PLATFORMS = ["douyin", "tencent", "kuaishou", "xiaohongshu", "bilibili",
+             "toutiao", "weibo"]
 
 rows: list[tuple[str, bool, str, str]] = []
 

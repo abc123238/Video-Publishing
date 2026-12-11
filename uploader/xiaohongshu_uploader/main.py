@@ -16,6 +16,8 @@ from conf import DEBUG_MODE, LOCAL_CHROME_HEADLESS, LOCAL_CHROME_PATH
 from uploader.base_video import BaseVideoUploader
 from utils.base_social_media import set_init_script
 from utils.login_qrcode import build_login_qrcode_path
+from utils.browser_launch import launch_browser
+from utils.login_qrcode import qr_png_bytes
 from utils.login_qrcode import decode_qrcode_from_path
 from utils.login_qrcode import print_terminal_qrcode
 from utils.login_qrcode import remove_qrcode_file
@@ -166,7 +168,11 @@ async def _save_xhs_qrcode(
         # src 是相对/跨域地址时，前端 <img> 加载不出来（显示空白）；直接截元素，
         # 回传真实 data URL，保证网页端一定能扫。
         qrcode_path.parent.mkdir(parents=True, exist_ok=True)
-        png = await qrcode_img.screenshot(path=str(qrcode_path))
+        png = await qr_png_bytes(page, qrcode_img)
+        if png:
+            qrcode_path.write_bytes(png)
+        else:
+            png = await qrcode_img.screenshot(path=str(qrcode_path))
         image_data_url = "data:image/png;base64," + base64.b64encode(png).decode()
 
     if previous_qrcode_path and previous_qrcode_path != qrcode_path:
@@ -210,10 +216,7 @@ async def cookie_auth(account_file):
         return True
 
     async with async_playwright() as playwright:
-        if LOCAL_CHROME_PATH:
-            browser = await playwright.chromium.launch(headless=True, executable_path=LOCAL_CHROME_PATH, args=["--no-proxy-server"])
-        else:
-            browser = await playwright.chromium.launch(headless=True, channel="chromium", args=["--no-proxy-server"])
+        browser = await launch_browser(playwright, headless=True, args=["--no-proxy-server"], merge_base=False)
         try:
             context = await browser.new_context(storage_state=account_file)
             context = await set_init_script(context)
@@ -284,7 +287,7 @@ async def xiaohongshu_cookie_gen(
     account_path.parent.mkdir(parents=True, exist_ok=True)
 
     async with async_playwright() as playwright:
-        browser = await playwright.chromium.launch(headless=headless, channel="chromium", args=_THROTTLE_ARGS)
+        browser = await launch_browser(playwright, headless=headless, args=_THROTTLE_ARGS, merge_base=False)
         context = await browser.new_context()
         context = await set_init_script(context)
         qrcode_path = None
@@ -765,7 +768,7 @@ class XiaoHongShuVideo(XiaoHongShuBaseUploader):
         xiaohongshu_logger.info(_msg("🧍", "小人先检查 cookie、视频文件、封面和发布时间"))
         await self.validate_upload_args()
         xiaohongshu_logger.info(_msg("🥳", "上传前检查通过"))
-        browser = await playwright.chromium.launch(headless=self.headless, channel="chromium", args=_THROTTLE_ARGS)
+        browser = await launch_browser(playwright, headless=self.headless, args=_THROTTLE_ARGS, merge_base=False)
         context = await browser.new_context(
             permissions=["geolocation"],
             storage_state=self.account_file,
@@ -888,7 +891,7 @@ class XiaoHongShuNote(XiaoHongShuBaseUploader):
         xiaohongshu_logger.info(_msg("🧍", "小人先检查 cookie、图片和发布时间"))
         await self.validate_upload_args()
         xiaohongshu_logger.info(_msg("🥳", "图文上传前检查通过"))
-        browser = await playwright.chromium.launch(headless=self.headless, channel="chromium", args=_THROTTLE_ARGS)
+        browser = await launch_browser(playwright, headless=self.headless, args=_THROTTLE_ARGS, merge_base=False)
         context = await browser.new_context(
             permissions=["geolocation"],
             storage_state=self.account_file,

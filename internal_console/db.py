@@ -132,6 +132,14 @@ def _migrate() -> None:
     if "tid" not in cols:
         # B 站投稿必须指定分区，其他平台留空
         execute("ALTER TABLE targets ADD COLUMN tid INTEGER")
+    if "error_kind" not in cols:
+        # 失败归类：validation/login/risk/upload/transcode/timeout/unknown
+        # 用来决定「要不要提示用户去重新扫码」，避免把标题字数这类本地校验也归到登录态
+        execute("ALTER TABLE targets ADD COLUMN error_kind TEXT NOT NULL DEFAULT ''")
+    if "retry_now" not in cols:
+        # 用户手动「改文案重发」时置 1：跳过同账号冷却，立刻排队；
+        # 自动重排（任务级重试）仍然遵守冷却，避免连续轰炸平台
+        execute("ALTER TABLE targets ADD COLUMN retry_now INTEGER NOT NULL DEFAULT 0")
 
 
 def query(sql: str, params: tuple = ()) -> list[sqlite3.Row]:

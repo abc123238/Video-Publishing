@@ -56,6 +56,18 @@ PLATFORM_LOGIN = {
         "keys": ["SESSDATA", "bili_jct"],
         "tip": "B站扫码登录，用 B站 App 扫网页上的二维码并确认即可，无需本机终端。",
     },
+    "toutiao": {
+        "label": "今日头条",
+        "mode": "web",
+        "keys": ["sessionid", "sid_tt", "uid_tt"],
+        "tip": "头条号后台用抖音 App 扫码登录，扫码后手机上确认即可。",
+    },
+    "weibo": {
+        "label": "微博",
+        "mode": "web",
+        "keys": ["SUB", "SUBP", "SSOLoginState"],
+        "tip": "微博网页扫码登录，用微博 App 扫弹层里的二维码并确认。",
+    },
 }
 
 STATE_LABEL = {

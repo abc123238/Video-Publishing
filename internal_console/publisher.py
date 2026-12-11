@@ -16,7 +16,7 @@ import time
 from datetime import datetime, timedelta
 from pathlib import Path
 
-from . import db, media
+from . import db, failure, media
 
 PLATFORM_LABEL = {
     "douyin": "抖音",
@@ -24,6 +24,8 @@ PLATFORM_LABEL = {
     "kuaishou": "快手",
     "xiaohongshu": "小红书",
     "bilibili": "B站",
+    "toutiao": "今日头条",
+    "weibo": "微博",
 }
 
 # 各平台封面参数不同：抖音/视频号用 --thumbnail-portrait（3:4 竖版），
@@ -34,11 +36,18 @@ THUMBNAIL_FLAG = {
     "kuaishou": "--thumbnail",
     "xiaohongshu": "--thumbnail",
     "bilibili": "--thumbnail",
+    "toutiao": "--thumbnail",
+    "weibo": "--thumbnail",
 }
 
 # B 站走 biliup，不是浏览器自动化，CLI 里没有 --headless/--headed，
 # 多传这个参数会直接 unrecognized arguments 报错
 NO_RUNTIME_FLAGS = {"bilibili"}
+
+# 哪些平台的 upload-video 子命令真的接受 --schedule。
+# 微博的 CLI 根本没有这个参数，无条件追加会 unrecognized arguments 直接失败，
+# 所以这里必须白名单而不是黑名单（以后加平台不会踩同一个坑）。
+SCHEDULE_PLATFORMS = {"douyin", "tencent", "kuaishou", "xiaohongshu", "bilibili", "toutiao"}
 TASK_TIMEOUT = 30 * 60          # 单次上传上限，防止浏览器卡死占住队列
 LOG_DIR = db.DATA_DIR / "logs"  # 每次执行的完整输出，卡住时可直接 tail
 
@@ -57,6 +66,10 @@ SMS_MARKERS = ("等待验证码输入", "检测到短信验证码弹窗")
 # 上传阶段的空转检测：这句会每 2 秒刷一次，直到页面出现「重新上传」
 UPLOAD_SPIN_MARKER = "正在努力上传视频"
 UPLOAD_DONE_MARKERS = ("视频已经传完啦", "视频发布成功", "cookie 更新完毕")
+
+# 出现这些字样，说明平台在要求人工「扫码验证/扫码登录」——无头模式看不到二维码，
+# 需要把浏览器窗口弹出来让用户扫码。命中后自动改用可见窗口重跑一次。
+HUMAN_WINDOW_MARKERS = ("扫码验证", "扫码登录", "手机扫码", "扫描二维码")
 
 # 风控/违规信号：子进程输出里一旦出现这些字样，说明平台已经在警告，
 # 必须立即杀掉进程，不能让它继续点——继续只会加重处罚（限流甚至封号）。
@@ -86,6 +99,36 @@ def platform_lock(platform: str) -> threading.Lock:
     return _PLATFORM_LOCKS.get(platform, _FALLBACK_LOCK)
 
 
+def cooldown_until(platform: str, account: str) -> str | None:
+    """这个账号还要冷却多久，返回「预计开始时间」字符串；不在冷却里就返回 None。
+
+    界面要显示它：`_claim_next` 会让刚失败过的账号等 N 分钟才再领任务，
+    但以前前端只显示「排队中」，用户点了重试看到一动不动会以为卡死。
+    """
+    try:
+        cooldown_min = int(db.get_setting("account_cooldown_minutes") or 15)
+    except (TypeError, ValueError):
+        cooldown_min = 15
+    if cooldown_min <= 0:
+        return None
+    row = db.one(
+        "SELECT MAX(finished_at) AS last FROM targets"
+        " WHERE platform = ? AND account = ? AND finished_at IS NOT NULL",
+        (platform, account),
+    )
+    last = (row["last"] if row else "") or ""
+    if not last:
+        return None
+    try:
+        last_dt = datetime.strptime(last, "%Y-%m-%d %H:%M:%S")
+    except ValueError:
+        return None
+    until = last_dt + timedelta(minutes=cooldown_min)
+    if until <= datetime.now():
+        return None
+    return until.strftime("%H:%M")
+
+
 def clean_line(line: str) -> str:
     return ANSI_FRAGMENT_RE.sub("", ANSI_RE.sub("", line))
 
@@ -95,12 +138,21 @@ def headed_enabled() -> bool:
     return db.get_setting("background_mode") == "0"
 
 
+def _needs_human_window(result: dict) -> bool:
+    """本次无头执行是否因「需要人工扫码/短信验证」而无法继续，应在可见窗口里重跑。"""
+    if result.get("sms"):
+        return True
+    out = result.get("output") or ""
+    return any(m in out for m in HUMAN_WINDOW_MARKERS)
+
+
 def write_verify_code(code: str, platform: str) -> None:
     """交给上游的验证码：写文件是它在无终端环境下的唯一入口。"""
     verify_code_path(platform).write_text(code.strip(), encoding="utf-8")
 
 
-def build_command(target, video_path: str, cover_path: str | None) -> list[str]:
+def build_command(target, video_path: str, cover_path: str | None,
+                  force_headed: bool = False) -> list[str]:
     """把一条发布目标翻译成 sau 命令。
 
     各平台 CLI 参数并不一致，这里必须逐平台处理，不能一套参数打天下：
@@ -119,7 +171,7 @@ def build_command(target, video_path: str, cover_path: str | None) -> list[str]:
         "--tags", target["tags"] or "",
     ]
     if platform not in NO_RUNTIME_FLAGS:
-        argv.append("--headed" if headed_enabled() else "--headless")
+        argv.append("--headed" if (force_headed or headed_enabled()) else "--headless")
 
     if platform == "bilibili":
         tid = target["tid"] if "tid" in target.keys() else None
@@ -128,6 +180,10 @@ def build_command(target, video_path: str, cover_path: str | None) -> list[str]:
         argv += ["--tid", str(int(tid))]
 
     if target["schedule"]:
+        if platform not in SCHEDULE_PLATFORMS:
+            # 兜底：正常提交/重发时已在 API 层拦掉，这里防止其它入口绕过
+            raise ValueError(
+                f"{PLATFORM_LABEL.get(platform, platform)}不支持定时发布，请清空定时时间再试")
         argv += ["--schedule", target["schedule"]]
 
     if cover_path and platform in THUMBNAIL_FLAG:
@@ -175,16 +231,18 @@ def _claim_next():
         # 账号被停用（enabled=0）或已删除的，一律不领取，避免向被封/限流账号继续发布。
         "   AND EXISTS (SELECT 1 FROM accounts a"
         "       WHERE a.platform = tg.platform AND a.alias = tg.account AND a.enabled = 1)"
-        "   AND NOT EXISTS (SELECT 1 FROM targets t2"
+        # 冷却只挡「自动连发」：用户手动改文案重发时置了 retry_now=1，直接放行
+        "   AND (tg.retry_now = 1 OR NOT EXISTS (SELECT 1 FROM targets t2"
         "       WHERE t2.platform = tg.platform AND t2.account = tg.account"
-        "         AND t2.finished_at IS NOT NULL AND t2.finished_at > ?)"
+        "         AND t2.finished_at IS NOT NULL AND t2.finished_at > ?))"
         " ORDER BY tg.id LIMIT 1",
         (cutoff,),
     )
     if not row:
         return None
     db.execute(
-        "UPDATE targets SET status='running', attempt=attempt+1, started_at=? WHERE id=?",
+        "UPDATE targets SET status='running', attempt=attempt+1, started_at=?, retry_now=0"
+        " WHERE id=?",
         (db.now(), row["id"]),
     )
     db.execute("UPDATE tasks SET status='running' WHERE id=?", (row["task_id"],))
@@ -389,6 +447,18 @@ def _execute_once(argv, log_path: Path, vcode: Path, target_id: int,
             "risk": risk_hit, "risk_line": risk_seen["line"], "error": ""}
 
 
+def _fail(row, error: str, kind: str = "") -> None:
+    """记一次失败：error 写原因，error_kind 决定页面要不要提示重新扫码。"""
+    db.execute(
+        "UPDATE targets SET status='failed', error=?, error_kind=?, finished_at=? WHERE id=?",
+        (error, kind, db.now(), row["id"]),
+    )
+    label = PLATFORM_LABEL.get(row["platform"], row["platform"])
+    db.audit("system", "发布失败", f"任务#{row['task_id']}",
+             f"{label}/{row['account']}：{error[:200]}")
+    _refresh_task(row["task_id"])
+
+
 def _run_target(row) -> None:
     # 发布前先做编码体检：非 H.264 或分辨率过低的视频，抖音等平台的网页上传
     # 根本解码不了，会一直「上传失败→重试」到超时。这里先统一转成 H.264，
@@ -400,28 +470,38 @@ def _run_target(row) -> None:
                 "UPDATE targets SET output=? WHERE id=?", (msg + "\n", row["id"])),
         )
     except media.TranscodeError as exc:
-        db.execute(
-            "UPDATE targets SET status='failed', error=?, finished_at=? WHERE id=?",
-            (str(exc), db.now(), row["id"]),
-        )
-        label = PLATFORM_LABEL.get(row["platform"], row["platform"])
-        db.audit("system", "发布失败", f"任务#{row['task_id']}",
-                 f"{label}/{row['account']}：视频预处理失败：{exc}")
-        _refresh_task(row["task_id"])
+        _fail(row, str(exc), "transcode")
         return
 
+    # 标题字数这类本地校验当场判失败：省掉一次浏览器冷启动，也避免把
+    # 「标题至少 2 字」这种明显原因混进登录态提示里。
+    problem = failure.title_problem(row["platform"], row["title"])
+    if problem:
+        _fail(row, f"{problem}。请在发布记录里点「改文案重发」改好标题再发。", "validation")
+        return
+
+    # 没上传封面时用视频首帧自动截一张：微博后台把封面设为必填，不给就发不出去；
+    # 其余平台不给就只能吃默认第一帧，主动截一张反而更可控。
+    cover_path = row["cover_path"]
+    if not cover_path and row["platform"] in media.COVER_RATIO:
+        try:
+            cover_path = media.extract_cover(
+                video_path, row["platform"],
+                on_log=lambda msg: db.execute(
+                    "UPDATE targets SET output=? WHERE id=?", (msg + "\n", row["id"])),
+            )
+        except media.TranscodeError:
+            cover_path = None      # 截不出来就别带，让平台自己取首帧
+    else:
+        # 重试旧任务：头条竖版视频若带着修复前的横版封面，重新截竖版封面，
+        # 否则头条会裁成低清并弹「上传更清晰的封面」拦截发布。
+        cover_path = media.ensure_cover_for_video(video_path, row["platform"], cover_path)
+
     try:
-        argv = build_command(row, video_path, row["cover_path"])
+        argv = build_command(row, video_path, cover_path)
     except ValueError as exc:
         # 参数不完整（例如 B 站缺分区）当场失败，不要进入子进程白跑一遍
-        db.execute(
-            "UPDATE targets SET status='failed', error=?, finished_at=? WHERE id=?",
-            (str(exc), db.now(), row["id"]),
-        )
-        label = PLATFORM_LABEL.get(row["platform"], row["platform"])
-        db.audit("system", "发布失败", f"任务#{row['task_id']}",
-                 f"{label}/{row['account']}：{exc}")
-        _refresh_task(row["task_id"])
+        _fail(row, str(exc), failure.classify(row["platform"], str(exc))["kind"] or "validation")
         return
     db.execute("UPDATE targets SET command=?, needs_code=0 WHERE id=?", (" ".join(argv), row["id"]))
 
@@ -435,59 +515,86 @@ def _run_target(row) -> None:
 
     final: dict = {}
     with platform_lock(row["platform"]):
-        for attempt in range(1, MAX_ATTEMPTS + 1):
-            vcode.unlink(missing_ok=True)   # 清掉上一轮残留，避免误用过期验证码
+        vcode.unlink(missing_ok=True)   # 清掉上一轮残留，避免误用过期验证码
+        final = _execute_once(argv, log_path, vcode, row["id"], sms_wait, upload_wait)
+        # 瞬时故障（页面抖动等）：原有的一次自动重试
+        for _ in range(MAX_ATTEMPTS - 1):
+            if final["ok"] or was_cancelled(row["id"]) or not _is_transient_failure(final):
+                break
+            label = PLATFORM_LABEL.get(row["platform"], row["platform"])
+            db.audit(
+                "system", "自动重试",
+                f"任务#{row['task_id']}",
+                f"{label}/{row['account']}：命中瞬时故障，自动重试一次",
+            )
+            time.sleep(2)
+            vcode.unlink(missing_ok=True)
             final = _execute_once(argv, log_path, vcode, row["id"], sms_wait, upload_wait)
-            if final["ok"]:
-                break
-            if was_cancelled(row["id"]):   # 已取消就不再重试，避免被当成瞬时故障再发一遍
-                break
-            if attempt < MAX_ATTEMPTS and _is_transient_failure(final):
-                label = PLATFORM_LABEL.get(row["platform"], row["platform"])
-                db.audit(
-                    "system", "自动重试",
-                    f"任务#{row['task_id']}",
-                    f"{label}/{row['account']}：命中瞬时故障，自动重试一次",
-                )
-                time.sleep(2)
-                continue
-            break
+
+        # 无头模式遇到必须人工的「扫码验证/短信验证」：自动改用可见窗口重跑一次，
+        # 把浏览器窗口主动弹出来，让用户能看到二维码/验证框并完成验证，而不是静默失败。
+        if (not final["ok"] and not headed_enabled() and not was_cancelled(row["id"])
+                and _needs_human_window(final)):
+            argv = build_command(row, video_path, cover_path, force_headed=True)
+            label = PLATFORM_LABEL.get(row["platform"], row["platform"])
+            db.audit(
+                "system", "弹出可见窗口",
+                f"任务#{row['task_id']}",
+                f"{label}/{row['account']}：需要人工扫码/短信验证，已自动改用可见窗口重试，"
+                "请在弹出的浏览器窗口完成验证",
+            )
+            vcode.unlink(missing_ok=True)
+            final = _execute_once(argv, log_path, vcode, row["id"], sms_wait, upload_wait)
 
     output = final["output"]
     ok = final["ok"]
     error = final["error"]
+    error_kind = ""
     if final.get("risk"):
+        error_kind = "risk"
         error = (
             "检测到平台风控/违规提示，已立即停止，避免加重处罚（限流或封号）："
             f"{(final.get('risk_line') or '').strip()[:200]} 日志：{log_path}"
         )
     elif final["upload"]:
+        error_kind = "upload"
         error = (
             f"上传阶段超过 {upload_wait // 60} 分钟没有完成，脚本被中断。"
             "常见原因是页面被弹回首页/上传页刷新，而脚本仍在等「重新上传」标志。"
             f"建议先在有头窗口确认账号能正常进入上传页，再重试。日志：{log_path}"
         )
     elif final["sms"]:
+        error_kind = "sms"
         who = PLATFORM_LABEL.get(row["platform"], row["platform"])
         error = (
             f"{who}要求短信验证码，{sms_wait} 秒内没有收到输入，已中断。"
             f"请重新提交，并在任务详情页把收到的验证码填进去。日志：{log_path}"
         )
     elif final["timeout"]:
+        error_kind = "timeout"
         error = f"执行超时（超过 {TASK_TIMEOUT // 60} 分钟），浏览器可能卡住。日志：{log_path}"
     elif not ok and not error:
-        tail = output[-1500:]
-        error = tail or f"退出码 {final['returncode']}，且没有任何输出。日志：{log_path}"
+        # 不再把最后 1500 字日志整段当原因（里面混着「已识别到…登录凭证」这类中性行，
+        # 会被误判成登录问题）。先挑出真正的报错行，再按类型归类。
+        cls = failure.classify(row["platform"], "", output)
+        error_kind = cls["kind"]
+        if cls["summary"]:
+            error = f"{cls['summary']}\n完整日志：{log_path}"
+        else:
+            error = f"退出码 {final['returncode']}，且没有任何输出。日志：{log_path}"
 
     # 用户点了「取消发布」：不论子进程怎么退出，结果一律记成已取消
     if was_cancelled(row["id"]):
         ok = False
+        error_kind = ""
         error = "已取消发布"
 
     vcode.unlink(missing_ok=True)
     db.execute(
-        "UPDATE targets SET status=?, output=?, error=?, finished_at=?, needs_code=0 WHERE id=?",
-        ("success" if ok else "failed", output[-4000:], error, db.now(), row["id"]),
+        "UPDATE targets SET status=?, output=?, error=?, error_kind=?, finished_at=?,"
+        " needs_code=0 WHERE id=?",
+        ("success" if ok else "failed", output[-4000:], error,
+         "" if ok else error_kind, db.now(), row["id"]),
     )
     with _RUNNING_LOCK:
         _CANCELLED.discard(row["id"])

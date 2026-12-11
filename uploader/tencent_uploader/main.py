@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import inspect
+import json
 import os
 import re
 import time
@@ -18,6 +19,7 @@ from patchright.async_api import async_playwright
 from conf import BASE_DIR, DEBUG_MODE, LOCAL_CHROME_HEADLESS, LOCAL_CHROME_PATH
 from uploader.base_video import BaseVideoUploader
 from utils.base_social_media import set_init_script
+from utils.browser_launch import launch_browser
 from utils.log import tencent_logger
 
 TENCENT_LOGIN_URL = "https://channels.weixin.qq.com"
@@ -68,30 +70,6 @@ def _build_login_result(
         "qrcode": qrcode,
         "current_url": current_url,
     }
-
-
-def _build_launch_kwargs(headless: bool) -> dict:
-    # 有头模式下，浏览器窗口一旦被遮挡/最小化/桌面会话不活跃，Chromium 会对后台标签
-    # 做定时器与渲染节流，导致视频号发布表单 iframe 的 Vue 迟迟不挂载——页面一直转圈，
-    # 最终报「未找到视频号文件上传框」。这里显式关掉各种后台节流，保证表单能正常加载。
-    launch_kwargs = {
-        "headless": headless,
-        "args": [
-            "--disable-background-timer-throttling",
-            "--disable-backgrounding-occluded-windows",
-            "--disable-renderer-backgrounding",
-            "--disable-features=CalculateNativeWinOcclusion",
-            # 绕过系统代理直连（系统代理被本机代理软件改写时，上传/登录会卡在网页端）。
-            "--no-proxy-server",
-        ],
-    }
-    if LOCAL_CHROME_PATH:
-        launch_kwargs["executable_path"] = LOCAL_CHROME_PATH
-    else:
-        # 用 Playwright 自带 chromium（channel="chromium"），不要求本机装 Google Chrome，
-        # 与抖音/小红书/快手保持一致，便于无 Chrome 的机器直接扫码登录。
-        launch_kwargs["channel"] = "chromium"
-    return launch_kwargs
 
 
 def _get_qrcode_utils():
@@ -149,7 +127,7 @@ async def cookie_auth(account_file):
     if os.environ.get("SAU_SKIP_COOKIE_CHECK") == "1":
         return True
     async with async_playwright() as playwright:
-        browser = await playwright.chromium.launch(**_build_launch_kwargs(headless=True))
+        browser = await launch_browser(playwright, headless=True)
         try:
             context = await browser.new_context(storage_state=account_file)
             context = await set_init_script(context)
@@ -266,6 +244,15 @@ async def _save_tencent_qrcode(page: Page, account_file: str, previous_qrcode_pa
             tencent_logger.info(_msg("🧹", f"临时二维码文件已清理: {previous_qrcode_path}"))
 
     tencent_logger.info(_msg("🖼️", f"二维码已经准备好啦，已保存到: {qrcode_path}"))
+    # 网页端会直接把二维码弹给同事扫，终端那套 cv2 解码+重绘纯属白算（解码几十 KB 的图要几秒）
+    if qrcode_callback:
+        qrcode_info = {
+            "image_path": str(qrcode_path),
+            "image_data_url": qrcode_src,
+        }
+        await _emit_qrcode_callback(qrcode_callback, qrcode_info)
+        return qrcode_info
+
     qrcode_content = qrcode_utils["decode_qrcode_from_path"](qrcode_path)
     if qrcode_content:
         qrcode_utils["print_terminal_qrcode"](qrcode_content, qrcode_path, "微信")
@@ -285,7 +272,35 @@ async def _save_tencent_qrcode(page: Page, account_file: str, previous_qrcode_pa
     return qrcode_info
 
 
+TENCENT_LOGIN_COOKIES = ("sessionid",)
+TENCENT_LOGIN_COMPANION_COOKIES = ("wxuin", "slave_sid")
+
+
+async def _tencent_has_login_cookies(context) -> bool:
+    """只看 cookie 判断是否登录成功——这是手机确认后最快出现的信号。
+
+    视频号页面自己跳转/渲染「发表视频」按钮都可能慢十几秒，而 sessionid 这类 cookie
+    是服务端确认扫码时立刻种下的，读一次 cookie 只要几十毫秒。
+    """
+    try:
+        cookies = await context.cookies(["https://channels.weixin.qq.com", TENCENT_HOME_URL])
+    except Exception:
+        return False
+    names = {c.get("name") for c in cookies}
+    if not all(k in names for k in TENCENT_LOGIN_COOKIES):
+        return False
+    return any(k in names for k in TENCENT_LOGIN_COMPANION_COOKIES)
+
+
 async def _is_tencent_login_completed(page: Page) -> bool:
+    # 1) 先看 cookie：最快，也最不会被页面渲染拖慢
+    if await _tencent_has_login_cookies(page.context):
+        return True
+
+    # 2) 还没到 /platform 就说明仍在登录页，直接返回，避免在登录页上跑一堆文本选择器
+    if not page.url.startswith(TENCENT_HOME_URL):
+        return False
+
     publish_markers = [
         page.locator('div:has-text("发表视频")').first,
         page.locator('button:has-text("发表")').first,
@@ -297,9 +312,6 @@ async def _is_tencent_login_completed(page: Page) -> bool:
                 return True
         except Exception:
             continue
-
-    if not (page.url.startswith(TENCENT_UPLOAD_URL) or page.url.startswith(TENCENT_MANAGE_URL)):
-        return False
 
     login_markers = [
         page.locator("div.login-qrcode-wrap").first,
@@ -397,21 +409,24 @@ async def _wait_for_tencent_login(
     account_file: str,
     qrcode_info: dict | None,
     qrcode_callback=None,
-    poll_interval: int = 3,
-    max_checks: int = 100,
+    poll_interval: float = 1.0,
+    max_checks: int = 300,
 ) -> dict:
     qrcode_path = Path(qrcode_info["image_path"]) if qrcode_info else None
     scanned_logged = False
     for _ in range(max_checks):
         if await _is_tencent_login_completed(page):
-            tencent_logger.info(_msg("🥳", f"扫码成功，已经跳转到登录后页面: {page.url}"))
+            tencent_logger.info(_msg("🥳", f"扫码成功，已经登录: {page.url}"))
             return _build_login_result(True, "success", "视频号扫码登录成功", account_file, qrcode_info, page.url)
 
-        if not scanned_logged and await _is_tencent_qrcode_scanned(page):
+        # 下面两个检测都靠文本选择器扫 DOM，只在还没登录成功、还停在登录页时做，省掉无谓开销
+        on_login_page = not page.url.startswith(TENCENT_HOME_URL)
+
+        if on_login_page and not scanned_logged and await _is_tencent_qrcode_scanned(page):
             tencent_logger.info(_msg("📱", "已经扫码啦，还差手机端确认一下"))
             scanned_logged = True
 
-        if await _is_tencent_qrcode_expired(page):
+        if on_login_page and await _is_tencent_qrcode_expired(page):
             tencent_logger.warning(_msg("😵", "二维码失效了，小人马上去刷新"))
             await _refresh_tencent_qrcode(page)
             await asyncio.sleep(1)
@@ -431,18 +446,30 @@ async def _wait_for_tencent_login(
     return _build_login_result(False, "timeout", "等待视频号扫码登录超时", account_file, qrcode_info, page.url)
 
 
+def _storage_state_has_login(account_file: str | Path) -> bool:
+    """刚扫完码时直接看落盘的 storage_state，够就不要再起一个浏览器去校验。"""
+    try:
+        data = json.loads(Path(account_file).read_text(encoding="utf-8"))
+    except Exception:
+        return False
+    names = {c.get("name") for c in data.get("cookies", []) if isinstance(c, dict)}
+    if not all(k in names for k in TENCENT_LOGIN_COOKIES):
+        return False
+    return any(k in names for k in TENCENT_LOGIN_COMPANION_COOKIES)
+
+
 async def tencent_cookie_gen(
     account_file,
     qrcode_callback=None,
-    poll_interval: int = 3,
-    max_checks: int = 100,
+    poll_interval: float = 1.0,
+    max_checks: int = 300,
     headless: bool = LOCAL_CHROME_HEADLESS,
 ):
     account_file = _resolve_account_file(account_file)
     Path(account_file).parent.mkdir(parents=True, exist_ok=True)
 
     async with async_playwright() as playwright:
-        browser = await playwright.chromium.launch(**_build_launch_kwargs(headless=headless))
+        browser = await launch_browser(playwright, headless=headless)
         context = await browser.new_context()
         qrcode_path = None
         result = _build_login_result(False, "failed", "视频号登录失败", account_file)
@@ -468,9 +495,14 @@ async def tencent_cookie_gen(
                 max_checks=max_checks,
             )
             if result["success"]:
-                await asyncio.sleep(2)
+                # 登录态已经由 cookie 确认，先直接把 storage_state 落盘（原来还固定等 2 秒，
+                # 那 2 秒纯属白等）。落盘后文件里 cookie 齐全就直接收工，不再起第二个浏览器校验——
+                # 那次校验要重新启动浏览器、打开页面，又拖十几秒。
                 await context.storage_state(path=account_file)
-                if not await cookie_auth(account_file):
+                if not _storage_state_has_login(account_file):
+                    await asyncio.sleep(1)
+                    await context.storage_state(path=account_file)
+                if not _storage_state_has_login(account_file) and not await cookie_auth(account_file):
                     result = _build_login_result(
                         False,
                         "cookie_invalid",
@@ -505,8 +537,19 @@ async def tencent_setup(
     return_detail=False,
     qrcode_callback=None,
     headless: bool = LOCAL_CHROME_HEADLESS,
+    force_login: bool = False,
 ):
+    """force_login=True 跳过 cookie 预检——用户点的是「扫码登录」，先花十几秒起个浏览器
+    探旧 cookie 只会让二维码更晚出来。"""
     account_file = _resolve_account_file(account_file)
+    if force_login:
+        if not handle:
+            result = _build_login_result(False, "cookie_invalid", "未开启登录处理", account_file)
+            return result if return_detail else False
+        tencent_logger.info(_msg("🥹", "准备打开浏览器扫码登录"))
+        result = await tencent_cookie_gen(account_file, qrcode_callback=qrcode_callback, headless=headless)
+        return result if return_detail else result["success"]
+
     if not os.path.exists(account_file) or not await cookie_auth(account_file):
         if not handle:
             result = _build_login_result(False, "cookie_invalid", "cookie文件不存在或已失效", account_file)
@@ -1381,7 +1424,7 @@ class TencentVideo(TencentBaseUploader):
         await self.validate_upload_args()
         tencent_logger.info(_msg("🥳", "上传前检查通过"))
 
-        browser = await playwright.chromium.launch(**_build_launch_kwargs(headless=self.headless))
+        browser = await launch_browser(playwright, headless=self.headless)
         context = await browser.new_context(storage_state=self.account_file)
 
         try:
@@ -1493,7 +1536,7 @@ class TencentNote(TencentBaseUploader):
         await self.validate_upload_args()
         tencent_logger.info(_msg("🥳", "图文上传前检查通过"))
 
-        browser = await playwright.chromium.launch(**_build_launch_kwargs(headless=self.headless))
+        browser = await launch_browser(playwright, headless=self.headless)
         context = await browser.new_context(storage_state=self.account_file)
         context = await set_init_script(context)
 

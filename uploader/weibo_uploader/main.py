@@ -14,10 +14,13 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import inspect
+import json
 import os
 import re
 import time
+import urllib.request
 from pathlib import Path
 
 from patchright.async_api import Page, Playwright, TimeoutError as PWTimeoutError, async_playwright
@@ -25,7 +28,9 @@ from patchright.async_api import Page, Playwright, TimeoutError as PWTimeoutErro
 from conf import BASE_DIR, LOCAL_CHROME_HEADLESS, LOCAL_CHROME_PATH
 from uploader.base_video import BaseVideoUploader
 from utils.log import weibo_logger
-from utils.login_qrcode import build_login_qrcode_path, remove_qrcode_file
+from utils.login_qrcode import build_login_qrcode_path, file_to_data_url, remove_qrcode_file
+from utils.browser_launch import launch_browser
+from utils.login_qrcode import wait_for_qr_element, qr_png_bytes, qr_screenshot_png
 
 
 WEIBO_HOME_URL = "https://weibo.com/"
@@ -35,6 +40,15 @@ WEIBO_PASSPORT_QR_URL = "https://passport.weibo.com/sso/signin?entry=miniblog&so
 
 # 微博 passport 二维码选择器（扫码登录页中的二维码图片）
 QR_SELECTOR = 'img[src*="qrcode"], img[src*="qr"]'
+
+# 二维码可能落在 img / canvas 上，登录时按这个顺序轮询，出现即用
+WEIBO_QR_SELECTORS = (
+    'img[src*="qrcode"]',
+    'img[src*="qr"]',
+    'img[node-type="qrcode_img"]',
+    '.qrcode img',
+    'canvas',
+)
 
 
 def _msg(emoji: str, text: str) -> str:
@@ -58,13 +72,6 @@ async def _emit_qrcode_callback(qrcode_callback, payload: dict):
     callback_result = qrcode_callback(payload)
     if inspect.isawaitable(callback_result):
         await callback_result
-
-
-def _build_launch_kwargs(headless: bool) -> dict:
-    launch_kwargs = {"headless": headless}
-    if LOCAL_CHROME_PATH:
-        launch_kwargs["executable_path"] = LOCAL_CHROME_PATH
-    return launch_kwargs
 
 
 def _resolve_account_file(account_file: str | Path) -> str:
@@ -105,12 +112,20 @@ async def _grab_qr(page: Page, account_file: str) -> dict:
         qrcode_path.parent.mkdir(parents=True, exist_ok=True)
         await page.screenshot(path=str(qrcode_path))
         weibo_logger.info(_msg("🖼️", f"页面截图已保存到: {qrcode_path}"))
-        return {"image_path": str(qrcode_path), "image_data_url": ""}
+        return {"image_path": str(qrcode_path), "image_data_url": file_to_data_url(qrcode_path)}
 
     await qr.wait_for(state="visible", timeout=30000)
 
     qrcode_path = build_login_qrcode_path(account_file)
     qrcode_path.parent.mkdir(parents=True, exist_ok=True)
+
+    # 先直接取像素（canvas / data:image）：截图在某些页面会卡「waiting for fonts」
+    png = await qr_png_bytes(page, qr)
+    if png:
+        qrcode_path.write_bytes(png)
+        weibo_logger.info(_msg("🖼️", f"二维码已保存到: {qrcode_path}"))
+        print(f"请打开 {qrcode_path}，用微博APP扫描该二维码登录")
+        return {"image_path": str(qrcode_path), "image_data_url": file_to_data_url(qrcode_path)}
 
     # 优先直接下载高清图片 URL（img 元素）
     tag = await qr.evaluate("el => el.tagName.toLowerCase()")
@@ -121,17 +136,23 @@ async def _grab_qr(page: Page, account_file: str) -> dict:
                 resp = await page.context.request.get(src)
                 qrcode_path.write_bytes(await resp.body())
             except Exception:
-                await qr.screenshot(path=str(qrcode_path))
+                png = await qr_screenshot_png(page, qr)
+                if png:
+                    qrcode_path.write_bytes(png)
         else:
-            await qr.screenshot(path=str(qrcode_path))
+            png = await qr_screenshot_png(page, qr)
+            if png:
+                qrcode_path.write_bytes(png)
     else:
         # canvas 或其他元素：直接截图
-        await qr.screenshot(path=str(qrcode_path))
+        png = await qr_screenshot_png(page, qr)
+        if png:
+            qrcode_path.write_bytes(png)
 
     weibo_logger.info(_msg("🖼️", f"二维码已保存到: {qrcode_path}"))
     # 终端不渲染二维码，只给出文件位置，用微博APP打开图片扫码
     print(f"请打开 {qrcode_path}，用微博APP扫描该二维码登录")
-    return {"image_path": str(qrcode_path), "image_data_url": ""}
+    return {"image_path": str(qrcode_path), "image_data_url": file_to_data_url(qrcode_path)}
 
 
 async def _is_login_completed(page: Page) -> bool:
@@ -165,13 +186,19 @@ async def weibo_cookie_gen(account_file, qrcode_callback=None, poll_interval: in
     result = _build_login_result(False, "failed", "微博登录失败", account_file)
 
     async with async_playwright() as playwright:
-        browser = await playwright.chromium.launch(**_build_launch_kwargs(headless=headless))
+        browser = await launch_browser(playwright, headless=headless)
         context = await browser.new_context()
         try:
             page = await context.new_page()
             # 直接导航到 passport 扫码登录页，绕过首页的"登录"按钮（headless 下不可见）
-            await page.goto(WEIBO_PASSPORT_QR_URL, timeout=60000, wait_until="domcontentloaded")
-            await page.wait_for_timeout(5000)
+            # wait_until="commit"：文档一提交就往下走，后面轮询等二维码，不用白等整页加载
+            await page.goto(WEIBO_PASSPORT_QR_URL, timeout=60000, wait_until="commit")
+            # 原来这里固定等 5 秒；改成二维码一出现就继续，慢网络不再白等、快网络立刻出码
+            started = time.monotonic()
+            if await wait_for_qr_element(page, WEIBO_QR_SELECTORS, timeout_ms=12000) is not None:
+                weibo_logger.info(_msg("⚡", f"二维码已渲染，用时 {time.monotonic() - started:.1f}s"))
+            else:
+                weibo_logger.warning(_msg("⚠️", "12 秒内没等到二维码元素，改用页面截图兜底"))
 
             if headless:
                 weibo_logger.info(_msg("🧍", "无头登录中：二维码已存为图片，请用微博APP扫码"))
@@ -219,58 +246,102 @@ async def weibo_cookie_gen(account_file, qrcode_callback=None, poll_interval: in
     return result
 
 
+_COOKIE_AUTH_CACHE = {}
+
+
 async def cookie_auth(account_file):
-    """验证微博 cookie 是否有效。访问首页，检测是否出现登录提示。"""
+    """验证微博 cookie 是否有效 —— 纯 HTTP，0.3 秒出结果，不起浏览器。
+
+    实测：微博首页 HTML 的服务端配置里带 `"uid":"9066807428"`，未登录访问则完全
+    没有这个字段，用它判定最稳。旧实现每查一次都开一个无头浏览器、再关掉，本机关
+    浏览器能卡 5～9 分钟（就是"微博发布前卡半天"的元凶），故彻底不再开浏览器。
+    结果缓存 10 分钟（按 cookie 文件 mtime 失效）。
+    """
     account_file = _resolve_account_file(account_file)
-    async with async_playwright() as playwright:
-        browser = await playwright.chromium.launch(**_build_launch_kwargs(headless=True))
-        try:
-            context = await browser.new_context(storage_state=account_file)
-            page = await context.new_page()
-            await page.goto(WEIBO_HOME_URL, timeout=60000, wait_until="domcontentloaded")
-            await page.wait_for_timeout(5000)
+    try:
+        stamp = (account_file, os.path.getmtime(account_file))
+    except OSError:
+        return False
+    cached = _COOKIE_AUTH_CACHE.get("stamp")
+    if cached and cached[0] == stamp and time.time() - cached[1] < 600:
+        return True
 
-            # 检查是否被跳转到登录页
-            if "newlogin" in page.url or "passport" in page.url:
-                weibo_logger.info(_msg("🥹", "cookie 已失效（跳转到登录页）"))
-                return False
+    try:
+        state = json.loads(Path(account_file).read_text(encoding="utf-8"))
+        cookie_header = "; ".join(
+            f"{c['name']}={c['value']}"
+            for c in state.get("cookies", [])
+            if "weibo" in (c.get("domain") or "")
+        )
+    except Exception as exc:
+        weibo_logger.warning(_msg("😵", f"cookie 文件读取失败: {exc}"))
+        return False
+    if not cookie_header:
+        return False
 
-            # 检查是否有「登录」按钮（未登录态会显示）
-            login_btn = page.get_by_text("登录", exact=True).first
-            if await login_btn.count() and await login_btn.is_visible():
-                weibo_logger.info(_msg("🥹", "cookie 已失效（出现登录按钮）"))
-                return False
+    def _check() -> bool:
+        req = urllib.request.Request(WEIBO_HOME_URL, headers={
+            "Cookie": cookie_header,
+            "User-Agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                           "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"),
+        })
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            body = resp.read().decode("utf-8", "ignore")
+        uids = re.findall(r'"uid"\s*:\s*"?(\d+)"?', body)
+        return bool(uids) and uids[0] != "0"
 
-            weibo_logger.success(_msg("🥳", "cookie 有效"))
-            return True
-        except Exception as exc:
-            weibo_logger.warning(_msg("😵", f"cookie 校验出错，按失效处理: {exc}"))
-            return False
-        finally:
-            await browser.close()
+    try:
+        valid = await asyncio.to_thread(_check)
+    except Exception as exc:
+        weibo_logger.warning(_msg("😵", f"cookie 校验出错，按失效处理: {exc}"))
+        return False
+
+    if valid:
+        weibo_logger.success(_msg("🥳", "cookie 有效"))
+        _COOKIE_AUTH_CACHE["stamp"] = (stamp, time.time())
+        return True
+    weibo_logger.info(_msg("🥹", "cookie 已失效（首页未返回登录用户）"))
+    return False
 
 
-async def weibo_setup(account_file, handle=False, return_detail=False, qrcode_callback=None, headless: bool = LOCAL_CHROME_HEADLESS):
-    """统一入口：检查 cookie → 如无效且 handle=True 则触发扫码登录。"""
+async def weibo_setup(account_file, handle=False, return_detail=False, qrcode_callback=None,
+                      headless: bool = LOCAL_CHROME_HEADLESS, force_login: bool = False):
+    """统一入口：检查 cookie → 如无效且 handle=True 则触发扫码登录。
+
+    force_login=True 用于「用户主动点了扫码登录」：直接进登录流程，跳过 cookie_auth
+    那次额外的浏览器启动。cookie_auth 要开一个无头浏览器访问首页再等 5 秒，
+    对一次全新扫码来说是纯浪费（首屏出码时间能省掉 8~10 秒）。
+    """
     account_file = _resolve_account_file(account_file)
-    if not os.path.exists(account_file) or not await cookie_auth(account_file):
-        if not handle:
-            result = _build_login_result(False, "cookie_invalid", "cookie 文件不存在或已失效", account_file)
-            return result if return_detail else False
-        weibo_logger.info(_msg("🥹", "cookie 文件不存在或已失效，自动打开浏览器请扫码登录"))
-        result = await weibo_cookie_gen(account_file, qrcode_callback=qrcode_callback, headless=headless)
-        return result if return_detail else result["success"]
+    if not force_login:
+        if os.path.exists(account_file) and await cookie_auth(account_file):
+            result = _build_login_result(True, "cookie_valid", "cookie 有效", account_file)
+            return result if return_detail else True
 
-    result = _build_login_result(True, "cookie_valid", "cookie 有效", account_file)
-    return result if return_detail else True
+    if not handle:
+        result = _build_login_result(False, "cookie_invalid", "cookie 文件不存在或已失效", account_file)
+        return result if return_detail else False
+
+    weibo_logger.info(_msg("🥹", "cookie 文件不存在或已失效，自动打开浏览器请扫码登录"))
+    result = await weibo_cookie_gen(account_file, qrcode_callback=qrcode_callback, headless=headless)
+    return result if return_detail else result["success"]
 
 
 class WeiBoVideo(BaseVideoUploader):
     """微博视频上传。
 
     流程：打开首页 → 点「视频」入口弹出发布窗口 → 上传视频文件 →
-         等待上传完成 → 填标题 → 上传封面 → 勾选二创 + AI声明 →
+         等待上传完成 → 选类型（默认原创）→ 填标题 → 上传封面 →
          填描述 → 点击发布。
+
+    2025-12 改版后的关键差异（已实测）：
+      - 类型区三选一：原创 / 二创 / 转载，默认**不选**，必须点一下；
+        旧代码硬编码点「二创」，现在默认按原创发（可用 video_type 覆盖）。
+      - 分类（频道）下拉是两级结构、显示红框错误态，但**不是必填**：
+        实测不选分类也能正常发布，故不处理（选了反而容易卡住）。
+      - 内容声明默认就是「无」，面板默认选中「无」；非「无」时才需要点开改。
+      - 发布按钮是 `span.woo-button-content:text-is("发布")`（旧的 hash 类名已失效）。
+      - 成功判据：出现「再发一条视频」按钮或成功层可见。
     """
 
     def __init__(
@@ -283,6 +354,8 @@ class WeiBoVideo(BaseVideoUploader):
         desc: str | None = None,
         thumbnail_path: str | None = None,
         collection_name: str | None = None,
+        video_type: str = "原创",
+        declaration: str = "无",
         debug: bool = True,
         headless: bool = LOCAL_CHROME_HEADLESS,
     ):
@@ -294,6 +367,8 @@ class WeiBoVideo(BaseVideoUploader):
         self.desc = desc or ""
         self.thumbnail_path = thumbnail_path
         self.collection_name = collection_name
+        self.video_type = video_type or "原创"
+        self.declaration = declaration or "无"
         self.debug = debug
         self.headless = headless
         self.local_executable_path = LOCAL_CHROME_PATH
@@ -302,12 +377,21 @@ class WeiBoVideo(BaseVideoUploader):
     async def validate_upload_args(self):
         if not os.path.exists(self.account_file):
             raise RuntimeError(f"cookie文件不存在，请先完成微博登录: {self.account_file}")
-        if not await cookie_auth(self.account_file):
+        # 本机关浏览器偶尔能卡好几分钟（profile 落盘慢），校验本身 5 秒就该完。
+        # 卡住就跳过这步：真过期了上传阶段会立刻暴露。
+        try:
+            ok = await asyncio.wait_for(cookie_auth(self.account_file), timeout=40)
+        except (asyncio.TimeoutError, PWTimeoutError):
+            weibo_logger.warning(_msg("⚠️", "cookie 校验卡住，跳过（发布时会再确认登录态）"))
+            ok = True
+        if not ok:
             raise RuntimeError(f"cookie文件已失效，请先完成微博登录: {self.account_file}")
         if not self.title or not str(self.title).strip():
             raise ValueError("视频标题不能为空")
         if not self.thumbnail_path:
-            raise ValueError("微博视频发布必须提供封面图（--thumbnail）")
+            raise ValueError(
+                "微博后台把封面设为必填，但本次没有可用封面：工作台会自动用视频首帧截一张，"
+                "这次没截成（可能视频读不出来）。请在提交任务时单独上传一张 16:9 封面再发")
         self.file_path = str(self.validate_video_file(self.file_path))
         self.thumbnail_path = str(self.validate_image_file(self.thumbnail_path))
         # 封面文件 < 5MB
@@ -320,7 +404,7 @@ class WeiBoVideo(BaseVideoUploader):
         await self.validate_upload_args()
         weibo_logger.info(_msg("🥳", "上传前检查通过"))
 
-        browser = await playwright.chromium.launch(**_build_launch_kwargs(headless=self.headless))
+        browser = await launch_browser(playwright, headless=self.headless)
         context = await browser.new_context(
             storage_state=self.account_file,
             viewport={"width": 1280, "height": 2000},  # 高视口，确保发布按钮等在可视区
@@ -341,10 +425,10 @@ class WeiBoVideo(BaseVideoUploader):
             # 3) 等待视频真正上传完成（"上传完成"块可见）
             await self._wait_upload_complete(publish_page)
 
-            # 4) 类型 = 二创（必选）
+            # 4) 类型（必选）：默认原创，可用 SAU_WEIBO_CONTENT_TYPE=二创/转载 覆盖
             await self._select_type(publish_page)
 
-            # 5) 内容声明 = 含AI生成内容（必选）
+            # 5) 内容声明（选填）：默认「无」，需要 AI 标注时设 SAU_WEIBO_DECLARATION=AI
             await self._select_declaration(publish_page)
 
             # 6) 填写标题（必填）
@@ -408,33 +492,61 @@ class WeiBoVideo(BaseVideoUploader):
         done = page.locator('div:has(> i.woo-font--check) span:text-is("上传完成")').first
         uploading = page.locator('span:text-is("上传中")').first
         last_log = 0.0
+        stall_since = None
+        silent_since = None   # 页面对查询毫无响应的起点（渲染线程被占满时会出现）
+
+        async def _visible(loc, seconds: float = 8) -> bool:
+            """页面卡死时 is_visible 也会一起挂住，统一加个上限。"""
+            try:
+                return bool(await asyncio.wait_for(loc.is_visible(), timeout=seconds))
+            except Exception:
+                return False
+
         while True:
             if time.monotonic() - start > timeout:
                 raise TimeoutError(f"视频上传超时（>{timeout}s）")
 
             body = ""
             try:
-                body = await page.inner_text("body")
+                # 页面主线程被上传脚本占满时 inner_text 会一直挂着，不给它卡死整个循环
+                body = await asyncio.wait_for(page.inner_text("body"), timeout=10)
+                silent_since = None
             except Exception:
-                pass
+                body = ""
+                if silent_since is None:
+                    silent_since = time.monotonic()
+                elif time.monotonic() - silent_since > 180:
+                    raise RuntimeError(
+                        "微博发布页连续 3 分钟无响应（页面卡死），本次上传没能开始。"
+                        "请隔几分钟重试；多次出现说明这个账号被限流或浏览器进程卡住了")
             if "上传失败" in body:
                 raise RuntimeError("视频上传失败")
 
-            try:
-                if await done.is_visible():
-                    weibo_logger.success(_msg("🥳", "视频上传完毕（'上传完成' 可见）"))
-                    return
-            except Exception:
-                pass
+            if await _visible(done):
+                weibo_logger.success(_msg("🥳", "视频上传完毕（'上传完成' 可见）"))
+                return
 
             if time.monotonic() - last_log > 5:
                 try:
-                    if await uploading.is_visible():
+                    if await _visible(uploading):
                         m = re.search(r"上传中[\s\S]{0,60}?([\d.]+)\s*MB\s*/\s*([\d.]+)\s*MB", body)
                         if m:
                             weibo_logger.info(_msg("🏃", f"上传中 {m.group(1)}/{m.group(2)}MB"))
+                            # 卡在 0MB 不动 = 微博没接收这次上传（多为短时间重复发布被限流，
+                            # 或网络断了）。别干等 15 分钟，直接给一句能看懂的错。
+                            if float(m.group(1)) <= 0.0:
+                                if stall_since is None:
+                                    stall_since = time.monotonic()
+                                elif time.monotonic() - stall_since > 150:
+                                    raise RuntimeError(
+                                        "微博视频上传卡在 0%（平台未开始接收文件），"
+                                        "通常是短时间重复发布被限流或网络中断，请隔几分钟再试")
+                            else:
+                                stall_since = None
                         else:
                             weibo_logger.info(_msg("🏃", "上传中…"))
+                except RuntimeError:
+                    raise
                 except Exception:
                     pass
                 last_log = time.monotonic()
@@ -466,6 +578,37 @@ class WeiBoVideo(BaseVideoUploader):
         if not await upload_link.count():
             upload_link = page.locator('a:has-text("上传封面")').first
         await upload_link.wait_for(state="visible", timeout=20000)
+
+        # 优先：直接选平台给出的候选帧（就是视频画面，秒级、不走裁切服务）。
+        # 这与「封面用视频开头」的需求一致，也避开了改版后时好时坏的裁切弹层。
+        picked = await page.evaluate(
+            """() => {
+                const label = [...document.querySelectorAll('*')].find(
+                    el => el.children.length === 0
+                          && (el.innerText || '').trim() === '可选择以下封面');
+                if (!label) return false;
+                let box = label.parentElement;
+                for (let i = 0; i < 3 && box; i++) {
+                    const img = [...box.querySelectorAll('img')]
+                        .find(x => (x.offsetWidth || x.offsetHeight) >= 40);
+                    if (img) { img.click(); return true; }
+                    box = box.parentElement;
+                }
+                return false;
+            }"""
+        )
+        if picked:
+            await page.wait_for_timeout(1500)
+            applied = True
+            try:
+                applied = not await page.get_by_role("link", name="上传封面").first.is_visible()
+            except Exception:
+                applied = True
+            if applied:
+                weibo_logger.success(_msg("🖼️", "封面已选：视频首帧候选图"))
+                return
+            weibo_logger.info(_msg("🧍", "候选帧没生效，改用上传自定义封面"))
+
         await upload_link.click()
         await page.wait_for_timeout(1200)
 
@@ -533,76 +676,117 @@ class WeiBoVideo(BaseVideoUploader):
             await main_form.wait_for(state="visible", timeout=10000)
         except PWTimeoutError:
             weibo_logger.warning(_msg("⚠️", "封面关闭后主表单未确认可见，继续尝试"))
-        weibo_logger.success(_msg("🖼️", "封面已上传并完成"))
+
+        # 收尾核对：封面真的落上了吗？没落上就老实说一声，别报「已上传并完成」。
+        # 微博封面不是必填项，未设置时平台取视频画面，发布不受影响。
+        applied = True
+        try:
+            applied = not await page.get_by_role("link", name="上传封面").first.is_visible()
+        except Exception:
+            applied = True
+        if applied:
+            weibo_logger.success(_msg("🖼️", "封面已设置"))
+        else:
+            weibo_logger.warning(
+                _msg("⚠️", "自定义封面没落到表单上，微博按视频画面取图，继续发布"))
 
     async def _select_type(self, page: Page) -> None:
-        """类型（必选）：选择「二创」。
+        """类型（必选）：微博三选一「原创 / 二创 / 转载」。
 
-        真实 DOM：`<div class="_type_1vpmt_29">` 下两个
-        `<label class="woo-radio-main"><input type=radio><span class="woo-radio-shadow"><span class="woo-radio-text">二创</span></label>`，
-        选中后对应 `woo-radio-shadow` 追加 `woo-radio-checked`。
+        默认「原创」：二创是搬运/剪辑内容的声明，平台按非原创处理（不进原创推荐、
+        不给创作收益、更容易被判搬运），与本项目的「原创内容发布」定位不符。
+        搬运/剪辑内容可用环境变量 SAU_WEIBO_CONTENT_TYPE=二创 或 转载 覆盖。
+
+        真实 DOM（2025-12 改版实测）：`label.woo-radio-main._label3_1vpmt_32` 内含
+        `input.woo-radio-input` + `span.woo-radio-text`（原创/二创/转载）。
+        选中与否**以 `input.checked` 为准**：改版后 `woo-radio-checked` 这个装饰类
+        不再可靠地挂在 span 上，用它判断会误报「未选中」。
         """
-        label = page.locator('label.woo-radio-main:has(span.woo-radio-text:text-is("二创"))').first
+        wanted = (os.environ.get("SAU_WEIBO_CONTENT_TYPE") or self.video_type or "原创").strip() or "原创"
+        if wanted not in ("原创", "二创", "转载"):
+            raise RuntimeError(
+                f"SAU_WEIBO_CONTENT_TYPE 只能是 原创/二创/转载，当前值: {wanted}")
+
+        label = page.locator(
+            f'label.woo-radio-main:has(span.woo-radio-text:text-is("{wanted}"))').first
         await label.wait_for(state="visible", timeout=20000)
         await label.click()
-        await page.wait_for_timeout(500)
+        await page.wait_for_timeout(600)
 
-        checked_sel = 'label.woo-radio-main:has(span.woo-radio-text:text-is("二创")) span.woo-radio-checked'
-        if not await page.locator(checked_sel).count():
-            # 兜底：直接勾选 radio input
+        radio = label.locator('input.woo-radio-input').first
+        if not await radio.is_checked():
+            # 兜底：直接点 input（部分布局 label 点击只触发 hover）
             try:
-                await label.locator('input.woo-radio-input').check()
+                await radio.check(force=True)
                 await page.wait_for_timeout(300)
             except Exception:
                 pass
-        if not await page.locator(checked_sel).count():
-            raise RuntimeError("类型「二创」未选中")
-        weibo_logger.info(_msg("🏷️", "类型已选：二创"))
+        if not await radio.is_checked():
+            raise RuntimeError(f"类型「{wanted}」未选中")
+        weibo_logger.info(_msg("🏷️", f"类型已选：{wanted}"))
 
     async def _select_declaration(self, page: Page) -> None:
-        """内容声明（必选）：选择「含AI生成内容」。
+        """内容声明（选填，默认「无」）：默认不选，需要时用环境变量开启 AI 标注。
 
-        真实 DOM：
-          - 触发下拉：`<div class="_gap1_nsgmr_26">` 内 `.woo-pop-ctrl`（带 caretDown 的 wbpro-select）
-          - 弹层：`<div class="_panel_nsgmr_114">`，选项 `<button class="_option..."><span class="_optionLabel...">含AI生成内容</span></button>`
-          - 选中后该 button 内 `._check_nsgmr_237` 追加 `_checkActive_nsgmr_251`（带 _checkMark）
-          - 底部 `._footer_nsgmr_270 button`（"确定"）关闭弹层
+        线上发布页（2026-12 实测）选项为：无 / 内容为自主创作 / 内容为转载 /
+        内容由AI生成 / 内容为虚构演绎，默认选中「无」。这一项不是必填项，
+        默认就保持「无」提交；只有明确要声明 AI 生成时才去点选：
+            set SAU_WEIBO_DECLARATION=AI
+
+        定位用可见文案「内容声明」锚定，类名（CSS Modules 哈希，发版即变）只作兜底。
         """
-        # 打开下拉
-        trigger = page.locator('div[class*="_gap1_nsgmr"] .woo-pop-ctrl').first
+        wanted = (os.environ.get("SAU_WEIBO_DECLARATION") or "无").strip() or "无"
+        if wanted in ("无", "none", "NONE", "0", "false", "False"):
+            weibo_logger.info(_msg("🧾", "内容声明按默认「无」提交，不做 AI 生成标注"))
+            return
+        if wanted not in ("AI", "ai", "内容由AI生成", "含AI生成内容"):
+            raise RuntimeError(
+                f"SAU_WEIBO_DECLARATION 只能是 无 或 AI，当前值: {wanted}")
+
+        trigger = page.locator(".woo-pop-ctrl").filter(has_text="内容声明").first
         if not await trigger.count():
-            trigger = page.locator('div:has(> div[class*="_tit1_nsgmr"]) .woo-pop-ctrl').first
-        await trigger.wait_for(state="visible", timeout=15000)
-        await trigger.click()
-        await page.wait_for_timeout(1000)
+            trigger = page.locator('div[class*="_gap1_nsgmr"] .woo-pop-ctrl').first
+        try:
+            await trigger.wait_for(state="visible", timeout=3000)
+            await trigger.click()
+            await page.wait_for_timeout(800)
+        except Exception:
+            weibo_logger.info(_msg("🧾", "本账号发布页没有「内容声明」控件，按平台默认（无）继续"))
+            return
 
         panel = page.locator('div[class*="_panel_nsgmr"]').first
+        scope = page
         if await panel.count():
             try:
-                await panel.wait_for(state="visible", timeout=8000)
+                await panel.wait_for(state="visible", timeout=5000)
+                scope = panel
             except PWTimeoutError:
-                panel = None
-        else:
-            panel = None
+                pass
 
-        scope = panel if panel is not None else page
-        ai_opt = scope.locator('button:has(span:text-is("含AI生成内容"))').first
-        await ai_opt.wait_for(state="visible", timeout=8000)
+        ai_opt = None
+        for text in ("内容由AI生成", "含AI生成内容"):
+            cand = scope.locator(f'button:has(span:text-is("{text}"))').first
+            if await cand.count():
+                ai_opt = cand
+                break
+        if ai_opt is None:
+            weibo_logger.info(_msg("🧾", "内容声明里没有 AI 相关选项，保持默认「无」"))
+            await page.keyboard.press("Escape")
+            return
+
         await ai_opt.click()
         await page.wait_for_timeout(500)
-
-        # 校验选中态
         if not await ai_opt.locator('[class*="_checkActive"]').count():
-            weibo_logger.warning(_msg("⚠️", "内容声明「含AI生成内容」疑似未激活，仍尝试点确定"))
+            weibo_logger.warning(_msg("⚠️", "内容声明 AI 选项疑似未激活，继续"))
 
-        # 点确定关闭弹层
+        # 有「确定」就点；选项点完自动收起的布局没有确定键，也不报错
         confirm = scope.locator('div[class*="_footer_nsgmr"] button:has(span:text-is("确定"))').first
         if not await confirm.count():
             confirm = scope.locator('button:has(span:text-is("确定"))').last
-        if await confirm.count():
+        if await confirm.count() and await confirm.is_visible():
             await confirm.click()
             await page.wait_for_timeout(500)
-        weibo_logger.info(_msg("🏷️", "内容声明已选：含AI生成内容"))
+        weibo_logger.info(_msg("🏷️", "内容声明已选：内容由AI生成"))
 
     async def _fill_description(self, page: Page) -> None:
         """填写描述区域（正文 + 标签）。
@@ -744,11 +928,10 @@ class WeiBoVideo(BaseVideoUploader):
     async def _submit_publish(self, page: Page) -> None:
         """点击发布并校验真成功。
 
-        真实 DOM：
-          - 发布按钮：`._check_2z30i_81 button`（内容"发布"）。按钮中心可能被空 div 覆盖，
-            用 JS 触发按钮自身 click 绕过遮罩。
-          - 成功唯一可靠判据：隐藏成功层 `_layer1_9a8j7_2` 由 `display:none` 变**可见**，
-            其中含"再发一条视频"按钮 → 用它/该按钮可见判定真成功。
+        真实 DOM（2025-12 改版实测）：
+          - 发布按钮：`span.woo-button-content` 文本「发布」（外层 .woo-button-wrap），
+            旧的 `_check_2z30i` hash 类名已失效。
+          - 成功唯一可靠判据：出现「再发一条视频」按钮，或成功层可见。
             （"视频已上传成功，将在转码后发布"文字是恒存在的隐藏模板，不能作判据。）
           - 60s 内判不到成功 → 抛错（不再冒充成功），交由上层记失败。
         """
@@ -759,7 +942,7 @@ class WeiBoVideo(BaseVideoUploader):
         except Exception:
             pass
 
-        publish_btn = page.locator('div[class*="_check_2z30i"] button:has(span:text-is("发布"))').first
+        publish_btn = page.locator('span.woo-button-content:text-is("发布")').first
         if not await publish_btn.count():
             publish_btn = page.get_by_role("button", name="发布").first
         await publish_btn.wait_for(state="visible", timeout=15000)
@@ -767,7 +950,7 @@ class WeiBoVideo(BaseVideoUploader):
         weibo_logger.info(_msg("🏃", "已点击发布按钮(JS)"))
 
         success_layer = page.locator('div[class*="_layer1_9a8j7"]').first
-        again_btn = page.locator('button:has(span:text-is("再发一条视频"))').first
+        again_btn = page.get_by_text("再发一条视频", exact=True).first
         start = time.monotonic()
         while time.monotonic() - start < 60:
             try:

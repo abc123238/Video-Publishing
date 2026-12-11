@@ -17,6 +17,8 @@ from uploader.base_video import BaseVideoUploader
 from utils.base_social_media import set_init_script
 from utils.files_times import get_absolute_path
 from utils.login_qrcode import build_login_qrcode_path
+from utils.browser_launch import launch_browser
+from utils.login_qrcode import qr_png_bytes
 from utils.login_qrcode import decode_qrcode_from_path
 from utils.login_qrcode import print_terminal_qrcode
 from utils.login_qrcode import remove_qrcode_file
@@ -388,7 +390,11 @@ async def _save_ks_qrcode(page: Page, account_file: str, previous_qrcode_path: P
         # 改为截元素拿真实像素，既落盘也回传可用的 data URL。
         qrcode_path.parent.mkdir(parents=True, exist_ok=True)
         qrcode_img = page.locator('main#login-form div.qr-login img[alt="qrcode"]').first
-        png = await qrcode_img.screenshot(path=str(qrcode_path))
+        png = await qr_png_bytes(page, qrcode_img)
+        if png:
+            qrcode_path.write_bytes(png)
+        else:
+            png = await qrcode_img.screenshot(path=str(qrcode_path))
         image_data_url = "data:image/png;base64," + base64.b64encode(png).decode()
 
     if previous_qrcode_path and previous_qrcode_path != qrcode_path:
@@ -435,10 +441,7 @@ async def cookie_auth(account_file):
     if os.environ.get("SAU_SKIP_COOKIE_CHECK") == "1":
         return True
     async with async_playwright() as playwright:
-        if LOCAL_CHROME_PATH:
-            browser = await playwright.chromium.launch(headless=True, executable_path=LOCAL_CHROME_PATH, args=["--no-proxy-server"])
-        else:
-            browser = await playwright.chromium.launch(headless=True, channel="chromium", args=["--no-proxy-server"])
+        browser = await launch_browser(playwright, headless=True, args=["--no-proxy-server"], merge_base=False)
         try:
             context = await browser.new_context(storage_state=account_file)
             context = await set_init_script(context)
@@ -511,7 +514,7 @@ async def get_ks_cookie(
             if LOCAL_CHROME_PATH:
                 browser = await playwright.chromium.launch(headless=headless, executable_path=LOCAL_CHROME_PATH, args=_THROTTLE_ARGS)
             else:
-                browser = await playwright.chromium.launch(headless=headless, channel="chromium", args=_THROTTLE_ARGS)
+                browser = await launch_browser(playwright, headless=headless, args=_THROTTLE_ARGS, merge_base=False)
             context = await browser.new_context()
             should_close_context = True
         context = await set_init_script(context)
@@ -838,11 +841,7 @@ class KSVideo(KSBaseUploader):
                 args=_THROTTLE_ARGS,
             )
         else:
-            browser = await playwright.chromium.launch(
-                headless=self.headless,
-                channel="chromium",
-                args=_THROTTLE_ARGS,
-            )
+            browser = await launch_browser(playwright, headless=self.headless, args=_THROTTLE_ARGS, merge_base=False)
         context = await browser.new_context(storage_state=self.account_file)
         context = await set_init_script(context)
 
@@ -1153,11 +1152,7 @@ class KSNote(KSBaseUploader):
                 args=_THROTTLE_ARGS,
             )
         else:
-            browser = await playwright.chromium.launch(
-                headless=self.headless,
-                channel="chromium",
-                args=_THROTTLE_ARGS,
-            )
+            browser = await launch_browser(playwright, headless=self.headless, args=_THROTTLE_ARGS, merge_base=False)
         context = await browser.new_context(storage_state=self.account_file)
         context = await set_init_script(context)
 

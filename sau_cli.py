@@ -8,7 +8,8 @@ from typing import Sequence
 
 from sau_commands import (
     article, douyin, kuaishou, xiaohongshu, bilibili, tencent, alipay, weibo,
-    hupu, facebook, facebook_page, instagram, youtube, baijiahao, dayu, xueqiu, zhihu, wechat,
+    hupu, facebook, facebook_page, instagram, youtube, dayu, xueqiu, zhihu, wechat,
+    toutiao,
 )
 from sau_commands.arguments import resolve_account_file
 
@@ -20,6 +21,7 @@ PLATFORMS = {
     "xiaohongshu": xiaohongshu,
     "bilibili": bilibili,
     "tencent": tencent,
+    "toutiao": toutiao,
     "alipay": alipay,
     "weibo": weibo,
     "hupu": hupu,
@@ -27,7 +29,6 @@ PLATFORMS = {
     "facebook-page": facebook_page,
     "instagram": instagram,
     "youtube": youtube,
-    "baijiahao": baijiahao,
     "dayu": dayu,
     "xueqiu": xueqiu,
     "zhihu": zhihu,
@@ -52,6 +53,11 @@ async def dispatch(args: argparse.Namespace) -> int:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    # 命令行直接跑 sau 时同样要避开不可写的系统 Temp，否则浏览器起不来
+    from utils.browser_temp import ensure_browser_temp
+
+    ensure_browser_temp()
+
     parser = build_parser()
     args = parser.parse_args(list(argv) if argv is not None else None)
     try:

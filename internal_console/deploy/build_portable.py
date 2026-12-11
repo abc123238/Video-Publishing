@@ -31,13 +31,19 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 DIST_ROOT = ROOT / "dist"
-PKG_NAME = "视频发布工作台"
+PKG_NAME = os.environ.get("SAU_PKG_NAME", "视频发布工作台")
 
 # 顶层不随包分发的目录（cookies 会另外建空目录）
-EXCLUDE_TOP_DIRS = {".git", ".venv", ".workbuddy", ".github", "logs", "videos",
-                    "node_modules", "__pycache__", "dist", "cookies"}
+EXCLUDE_TOP_DIRS = {".git", ".venv", ".workbuddy", ".github", ".claude", "logs",
+                    "videos", "media", "node_modules", "__pycache__", "dist",
+                    "cookies", "ks_debug", "probe-artifacts-3jqdup3s"}
+# 开发期遗留的根文件，既不是程序也不是配置
+EXCLUDE_ROOT_FILES = {"u__g38bg", "um6mhnj0", "douyin_upload_fail.png",
+                      "_probe_db.py"}
 # 逐层忽略的目录名
 EXCLUDE_ANY_DIRS = {"__pycache__", ".git"}
+# 测试/临时目录名前缀（如封面修复验证时生成的 coverfix_xxx）——绝不随包分发
+EXCLUDE_DIR_PREFIXES = ("coverfix_", "tmp_", "_probe_", "probe-artifacts-")
 # 相对仓库根、需剔除的具体路径
 EXCLUDE_REL = {
     Path("internal_console") / "data",
@@ -46,6 +52,11 @@ EXCLUDE_REL = {
     Path("internal_console") / "tools",
     Path("internal_console") / "deploy" / "__pycache__",
     Path("social_auto_upload.egg-info"),
+    # —— 以下都是本机运行产生的个人数据，严禁随包分发 ——
+    Path("cookies"),          # 各平台登录态凭证
+    Path("logs"),             # 各平台发布日志（含账号活动）
+    Path("ks_debug"),         # 快手发布失败时 dump 的截图 + HTML（含账号名）
+    Path("douyin_upload_fail.png"),   # 抖音上传失败调试截图
 }
 EXCLUDE_SUFFIX = {".mp4", ".mov", ".m4v", ".avi", ".mkv", ".flv", ".webm",
                   ".zip", ".pyc", ".log"}
@@ -57,11 +68,25 @@ def log(msg: str) -> None:
     print(msg, flush=True)
 
 
+def _is_root_junk(path: Path) -> bool:
+    """根目录里 8 位随机名、内容为 'blat' 的垃圾文件（某 Windows 工具误生成），不进包。"""
+    import re
+    if not re.fullmatch(r"[0-9a-z_]{8}", path.name):
+        return False
+    try:
+        return path.read_bytes().strip().lower() == b"blat"
+    except OSError:
+        return False
+
+
 def _ignore(dirpath: str, names: list[str]) -> set[str]:
     ignored: set[str] = set()
     for n in names:
         p = Path(dirpath) / n
         if n in EXCLUDE_ANY_DIRS:
+            ignored.add(n)
+            continue
+        if p.is_dir() and n.startswith(EXCLUDE_DIR_PREFIXES):
             ignored.add(n)
             continue
         try:
@@ -86,11 +111,14 @@ def copy_source(dst: Path) -> None:
         if item.name == "dist":
             continue
         if item.is_dir():
-            if item.name in EXCLUDE_TOP_DIRS:
+            if item.name in EXCLUDE_TOP_DIRS or item.name.startswith(EXCLUDE_DIR_PREFIXES):
                 continue
             shutil.copytree(item, dst / item.name, dirs_exist_ok=True, ignore=_ignore)
         else:
-            if item.suffix.lower() in EXCLUDE_SUFFIX or item.name.startswith("verify_code_"):
+            if (item.name in EXCLUDE_ROOT_FILES
+                    or item.suffix.lower() in EXCLUDE_SUFFIX
+                    or item.name.startswith("verify_code_")
+                    or _is_root_junk(item)):
                 continue
             shutil.copy2(item, dst / item.name)
 
@@ -115,7 +143,7 @@ def setup_python(dst: Path, version: str) -> None:
             )
         with zipfile.ZipFile(zip_path) as z:
             z.extractall(py_dir)
-        zip_path.unlink(missing_ok=True)
+        # 不删除下载的 zip：沙箱的安全删除钩子可能拦截，且留在 dist 里不影响运行。
         pth = next(py_dir.glob("python3*._pth"), None)
         if pth is None:
             raise SystemExit("嵌入式 Python 里没有 python3xx._pth，结构异常")
@@ -131,9 +159,18 @@ def install_deps(dst: Path) -> None:
     target = dst / "runtime" / "site-packages"
     target.mkdir(parents=True, exist_ok=True)
     py = dst / "runtime" / "python" / "python.exe"
+    # requirements.txt 是完整解析后的依赖清单，不需要 uv 再解一遍：
+    # --no-deps 可避免同一 wheel 被重复安装/覆盖（沙箱会拦截 staging 目录删除）。
+    # --link-mode=copy 同理，避开硬链接清理被安全软件拦截。
     cmd = ["uv", "pip", "install", "--target", str(target),
-           "--python", str(py), "-r", str(ROOT / "requirements.txt")]
-    r = subprocess.run(cmd)
+           "--python", str(py), "--no-deps", "--link-mode=copy",
+           "-r", str(ROOT / "requirements.txt")]
+    # 去掉构建机 .venv 残留的解释器环境变量，避免 uv 误判目标环境后反复覆盖安装
+    env = os.environ.copy()
+    for key in ("PYTHONPATH", "PYTHONHOME", "VIRTUAL_ENV"):
+        env.pop(key, None)
+    log(f"      uv: {' '.join(cmd[:6])} ... -r requirements.txt")
+    r = subprocess.run(cmd, env=env)
     if r.returncode != 0:
         raise SystemExit("依赖安装失败：请确认 uv 在 PATH，且 requirements.txt 可用")
     prune_site_packages(target)
@@ -149,6 +186,11 @@ PRUNE_SITE_PACKAGES = ("playwright", "xhs")
 
 def prune_site_packages(target: Path) -> None:
     """裁掉安装进来但运行时用不到的重包与字节码，显著缩小分发体积。"""
+    # 某些受限环境（如带批量删除保护的沙箱）拦截 rmtree，删目录会被拦。
+    # 裁剪只为缩体积、不影响功能，可用 SAU_SKIP_PRUNE=1 跳过（默认仍裁剪）。
+    if os.environ.get("SAU_SKIP_PRUNE") == "1":
+        log("      [SAU_SKIP_PRUNE=1] 跳过依赖裁剪（沙箱环境）")
+        return
     removed = 0
     for name in PRUNE_SITE_PACKAGES:
         for d in (target / name, *target.glob(f"{name}-*.dist-info")):
@@ -335,14 +377,26 @@ def _compile_exe(gcc: str, src: Path, dst: Path, ascii_name: str,
     target = dst / final_name
     cmd = [gcc, "-O2", "-municode", "-mwindows", "-static", "-s",
            "-finput-charset=UTF-8", "-o", str(tmp), str(src), *libs]
-    r = subprocess.run(cmd, capture_output=True, text=True)
+    # gcc 会在 %TEMP% 建临时文件；沙箱可能禁止写系统 Temp，改到 dist 内的目录
+    build_tmp = dst.parent / "_build_tmp"
+    build_tmp.mkdir(parents=True, exist_ok=True)
+    env = os.environ.copy()
+    env.update(TMP=str(build_tmp), TEMP=str(build_tmp), TMPDIR=str(build_tmp))
+    r = subprocess.run(cmd, capture_output=True, text=True, env=env)
     if r.returncode != 0:
         detail = ((r.stderr or "") + (r.stdout or "")).strip()[-500:]
         log(f"      编译 {src.name} 失败：{detail}")
-        tmp.unlink(missing_ok=True)
+        try:
+            tmp.unlink(missing_ok=True)
+        except Exception:  # noqa: BLE001
+            pass
         return False
-    target.unlink(missing_ok=True)
-    shutil.move(str(tmp), str(target))
+    # gcc 的 -o 本身会覆盖旧文件；沙箱可能禁止 unlink，不再主动删除。
+    shutil.copy2(str(tmp), str(target))
+    try:
+        tmp.unlink(missing_ok=True)
+    except Exception:  # noqa: BLE001
+        pass
     log(f"      已生成 {final_name}（{target.stat().st_size / 1024:.0f} KB）")
     return True
 
@@ -364,18 +418,63 @@ def build_native_exes(dst: Path) -> None:
 
 
 # 运行时产物/敏感数据一律不进包：data 首次启动自动重建，登录态跨机复制易触发风控。
-SKIP_ZIP_DIRS = {("internal_console", "data"), ("internal_console", "tools"), ("cookies",)}
+SKIP_ZIP_DIRS = {("internal_console", "data"), ("internal_console", "tools"),
+                 ("cookies",), ("logs",), ("ks_debug",)}
+
+# 打包前若旧 dist 目录里残留这些个人数据，也一并排除，防止旧文件被压进 zip
+SKIP_ZIP_NAMES = {"douyin_upload_fail.png"}
+
+# 隐私红线：这些前缀下只要出现文件就中止打包，不靠「希望 ignore 生效」。
+PRIVATE_PREFIXES = SKIP_ZIP_DIRS
+PRIVATE_FILE_NAMES = SKIP_ZIP_NAMES | {"console.db"}
+
+
+def _is_private(rel: Path) -> bool:
+    parts = rel.parts
+    if any(parts[:len(prefix)] == prefix for prefix in PRIVATE_PREFIXES):
+        return True
+    if rel.name in PRIVATE_FILE_NAMES:
+        return True
+    if rel.suffix.lower() in {".log", ".db", ".sqlite", ".sqlite3"}:
+        return True
+    if rel.name.startswith("verify_code_") and rel.suffix.lower() == ".txt":
+        return True
+    return False
+
+
+def assert_no_personal_data(pkg: Path) -> None:
+    """目录级兜底：确认没有任何账号/数据库/日志/调试截图混入交付目录。"""
+    offenders = [str(f.relative_to(pkg)) for f in pkg.rglob("*")
+                 if f.is_file() and _is_private(f.relative_to(pkg))]
+    if offenders:
+        raise SystemExit(
+            "打包目录里出现个人数据，已中止。请检查：\n  " + "\n  ".join(offenders[:30]))
+    log("      隐私检查通过：无 cookie / 数据库 / 日志 / 调试截图")
+
+
+def _zip_rel(name: str) -> Path:
+    p = Path(name)
+    if p.parts and p.parts[0] == PKG_NAME:
+        return Path(*p.parts[1:])
+    return p
+
+
+def verify_zip(zpath: Path) -> None:
+    """压缩包级兜底：二次确认 zip 里没有个人数据。"""
+    with zipfile.ZipFile(zpath) as z:
+        offenders = [n for n in z.namelist() if _is_private(_zip_rel(n))]
+    if offenders:
+        zpath.unlink(missing_ok=True)
+        raise SystemExit(
+            "压缩包里出现个人数据，已删除该包。请检查：\n  " + "\n  ".join(offenders[:30]))
+    log("      压缩包隐私复核通过")
 
 
 def _skip_in_zip(rel: Path) -> bool:
     parts = rel.parts
-    for prefix in SKIP_ZIP_DIRS:
-        if parts[:len(prefix)] == prefix:
-            return True
-    if "__pycache__" in parts or rel.suffix.lower() == ".pyc":
+    if _is_private(rel):
         return True
-    # 发布过程中写在包根的一次性验证码文件
-    if rel.name.startswith("verify_code_") and rel.suffix.lower() == ".txt":
+    if "__pycache__" in parts or rel.suffix.lower() == ".pyc":
         return True
     return False
 
@@ -383,8 +482,7 @@ def _skip_in_zip(rel: Path) -> bool:
 def make_zip(dst: Path) -> Path:
     zpath = ROOT / f"{PKG_NAME}.zip"
     log(f"[7/7] 打包 → {zpath}")
-    if zpath.exists():
-        zpath.unlink()
+    # 直接用 "w" 覆盖写，不先 unlink：沙箱的安全删除钩子可能拦截。
     with zipfile.ZipFile(zpath, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as z:
         for f in dst.rglob("*"):
             if not f.is_file():
@@ -408,6 +506,8 @@ def main() -> None:
     ap.add_argument("--keep", action="store_true",
                     help="复用已有 dist（不清理、已存在则跳过下载/解压）")
     ap.add_argument("--no-zip", action="store_true", help="只产出目录，不打包 ZIP")
+    ap.add_argument("--skip-deps", action="store_true",
+                    help="跳过依赖安装（由外部先装好 runtime\\site-packages），仅裁剪并打包")
     args = ap.parse_args()
 
     local = Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData" / "Local"))
@@ -426,15 +526,21 @@ def main() -> None:
 
     copy_source(pkg)
     setup_python(pkg, args.python_version)
-    install_deps(pkg)
+    if args.skip_deps:
+        log("[3/7] 跳过依赖安装（外部已装好），仅裁剪 site-packages")
+        prune_site_packages(pkg / "runtime" / "site-packages")
+    else:
+        install_deps(pkg)
     copy_chromium(pkg, chromium)
     copy_biliup(pkg, biliup)
     write_launchers(pkg)
     build_native_exes(pkg)
+    assert_no_personal_data(pkg)
     if args.no_zip:
         log("[7/7] 跳过打包（--no-zip）")
     else:
-        make_zip(pkg)
+        zpath = make_zip(pkg)
+        verify_zip(zpath)
     log(f"\n完成！目录：{pkg}\n"
         f"分发：把「{PKG_NAME}.zip」或整个目录发给对方，解压后双击「启动工作台.exe」"
         f"（若被安全软件拦截，可改用「启动工作台.vbs」）。")

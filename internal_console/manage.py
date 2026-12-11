@@ -26,6 +26,8 @@ PLATFORM_LABEL = {
     "kuaishou": "快手",
     "xiaohongshu": "小红书",
     "bilibili": "B站",
+    "toutiao": "今日头条",
+    "weibo": "微博",
 }
 
 

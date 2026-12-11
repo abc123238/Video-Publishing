@@ -107,7 +107,8 @@
 
   /* ---------- 平台品牌色 ---------- */
   .p-douyin{--pc:#fe2c55} .p-tencent{--pc:#07c160} .p-kuaishou{--pc:#ff7f24}
-  .p-xiaohongshu{--pc:#ff2e4d} .p-bilibili{--pc:#fb7299}
+  .p-xiaohongshu{--pc:#ff2e4d} .p-bilibili{--pc:#fb7299} .p-toutiao{--pc:#f04142}
+  .p-weibo{--pc:#e6162d}
   .pdot{width:22px;height:22px;border-radius:7px;color:#fff;
         font-size:11px;font-weight:700;display:inline-flex;align-items:center;
         justify-content:center;flex:none;
@@ -126,12 +127,16 @@
   .plat.on{border-color:rgba(79,110,247,.6);border-left-color:var(--pc);
            box-shadow:0 0 0 3px var(--accent-ring),var(--shadow-2);
            background:linear-gradient(180deg,rgba(79,110,247,.045),#fff)}
-  .plat-head{display:flex;align-items:center;gap:10px;margin-bottom:12px}
+  .plat-head{display:flex;align-items:center;gap:10px;margin-bottom:12px;cursor:pointer}
   .plat-head input[type=checkbox]{width:16px;height:16px;margin:0;
         accent-color:var(--pc,var(--accent))}
   .plat-head b{font-size:14px;font-weight:700}
   .plat-body{display:none}
-  .plat.on .plat-body{display:block}
+  /* 勾选平台只表示「要发到这个平台」；点卡片任何位置（含提示气泡）才展开填写区 */
+  .plat.on.open .plat-body{display:block}
+  /* 折叠时提示气泡本身就是展开热区，给一点点可点的暗示 */
+  .plat:not(.open) .statehint.on{cursor:pointer}
+  .plat:not(.open) .statehint.on:hover{filter:brightness(.985)}
 
   .alertbox{border:1px solid #f1dcae;background:linear-gradient(180deg,#fffdf7,#fff8e9);
             border-radius:14px;padding:15px 17px;margin:14px 0;box-shadow:var(--shadow-1)}
@@ -309,7 +314,8 @@
 
 <script>
 const PLATFORM_LABEL = {douyin:"抖音", tencent:"视频号", kuaishou:"快手",
-                        xiaohongshu:"小红书", bilibili:"B站"};
+                        xiaohongshu:"小红书", bilibili:"B站", toutiao:"今日头条",
+                        weibo:"微博"};
 
 /* B站投稿必须指定分区（tid）。这里是常用分区，id 可在 B 站投稿页分区列表里核对。 */
 const BILI_TIDS = [
@@ -327,6 +333,10 @@ const TASK_STATUS = {
 };
 const TARGET_STATUS = {pending:["排队中",""], running:["发布中","run"],
   success:["成功","ok"], failed:["失败","err"]};
+
+/* 只有这些平台的 CLI 接受 --schedule。微博没有这个参数，
+   给它们画定时输入框只会让人填完正好失败，所以干脆不显示。 */
+const SCHEDULE_OK = ["douyin", "tencent", "kuaishou", "xiaohongshu", "bilibili", "toutiao"];
 
 /* 登录态：服务端 account_state 按本地 cookie 文件算出结论，
    前端只负责上色。状态顺序就是"需要处理的紧迫度"。 */
@@ -505,7 +515,7 @@ function renderSubmit() {
   const plats = platforms.map(p => {
     const accts = META.accounts.filter(a => a.platform === p);
     const info = pInfo(p);
-    return `<div class="plat p-${p}" id="plat-${p}">
+    return `<div class="plat p-${p}" id="plat-${p}" onclick="platCardClick(event,'${p}')">
       <div class="plat-head">
         <input type="checkbox" id="on-${p}" onchange="togglePlat('${p}')">
         <span class="pdot">${PLATFORM_LABEL[p][0]}</span>
@@ -513,6 +523,7 @@ function renderSubmit() {
         <span class="tag">${accts.length} 个账号</span>
         <span id="st-${p}"></span>
       </div>
+      <div class="statehint" id="sh-${p}" style="margin-bottom:2px"></div>
       <div class="plat-body">
         <div class="tip">${esc(info.tip || "")}${info.cover ? ` 　封面建议：${esc(info.cover)}。` : ""}</div>
         <div class="field"><label>发布账号（可多选，同平台多个账号会依次发布）</label>
@@ -526,14 +537,15 @@ function renderSubmit() {
         <div class="field"><label>标题（留空则用上面的任务名称，限 ${info.title_limit || 80} 字）</label>
           <input id="title-${p}" maxlength="${info.title_limit || 80}"
             placeholder="留空用任务名称；单独写会覆盖，不超过 ${info.title_limit || 80} 字"></div>
-        <div class="statehint" id="sh-${p}"></div>
         <div class="field"><label>描述 / 正文（留空则用上面的统一正文）</label>
           <textarea id="desc-${p}" placeholder="留空则使用统一正文；想单独写就在这里填，会覆盖统一正文"></textarea></div>
         <div class="grid">
           <div class="field"><label>话题标签（逗号分隔，不加 # 也会自动处理）</label>
             <input id="tags-${p}"></div>
-          <div class="field"><label>定时发布（可选，留空为立即发布）</label>
-            <input id="schedule-${p}" type="datetime-local"></div>
+          ${SCHEDULE_OK.includes(p) ? `<div class="field"><label>定时发布（可选，留空为立即发布）</label>
+            <input id="schedule-${p}" type="datetime-local"></div>` : `<div class="field">
+            <label>定时发布</label>
+            <div class="hint" style="padding-top:8px">${PLATFORM_LABEL[p]}不支持定时发布，勾了就是立即发出。</div></div>`}
         </div>
         ${p === "bilibili" ? `<div class="grid">
           <div class="field"><label>投稿分区（B站必填，投错分区会被限流）</label>
@@ -577,11 +589,17 @@ function renderSubmit() {
     <div class="card">
       <h3>发布平台</h3>
       <div class="sub">每个平台的标题、描述、标签建议分别填写，避免多平台同文案被判为机器发布。</div>
+      <div class="row" style="margin:2px 0 12px;gap:8px;align-items:center">
+        <button onclick="selectAllPlatforms(true)">一键全选</button>
+        <button onclick="selectAllPlatforms(false)">清空</button>
+        <span class="sub" id="plat-count" style="margin:0"></span>
+      </div>
       ${plats}
       <button class="primary" style="margin-top:8px" onclick="submitTask(this)">提交并发布</button>
     </div>`;
 
   platforms.forEach(updateAccountHint);
+  updatePlatformCount();
 }
 
 /* 选中账号的登录态即时提示：避免"提交了才发现这个号根本没登录" */
@@ -614,6 +632,9 @@ function updateAccountHint(p) {
   const needLink = blocked || ["invalid", "stale", "unknown"].includes(worst.state);
   tag.innerHTML = loginTag(worst);
 
+  // 全都就绪就别再铺一条绿色长句（"已识别到 xx 登录凭证…"）。卡片头上的「已登录」标签已经够了
+  if (tone === "ok") { box.className = "statehint"; box.innerHTML = ""; return; }
+
   let text;
   if (infos.length === 1) {
     text = worst.hint;
@@ -632,8 +653,48 @@ function updateAccountHint(p) {
 }
 
 function togglePlat(p) {
-  document.getElementById("plat-" + p)
-    .classList.toggle("on", document.getElementById("on-" + p).checked);
+  const card = document.getElementById("plat-" + p);
+  const box = document.getElementById("on-" + p);
+  card.classList.toggle("on", box.checked);
+  if (!box.checked) {  // 取消勾选就收回填写区，避免箭头朝下但内容还露着
+    card.classList.remove("open");
+  }
+  updatePlatformCount();
+}
+
+/* 勾选只是「要不要发到这个平台」；点卡片本身（名称那行、登录状态、黄色/绿色提示气泡）
+   就展开填写区，再点收起。表单里的控件、链接不参与展开，避免误触。 */
+function platCardClick(ev, p) {
+  if (ev.target.closest(".plat-body, .lnk, a, button, label, input, textarea, select")) return;
+  toggleExpand(p);
+}
+
+function toggleExpand(p) {
+  const card = document.getElementById("plat-" + p);
+  const box = document.getElementById("on-" + p);
+  if (!card || !box) return;
+  if (!box.checked) { box.checked = true; togglePlat(p); }
+  card.classList.toggle("open");
+}
+
+function selectAllPlatforms(on) {
+  document.querySelectorAll('[id^="on-"]').forEach(box => {
+    if (box.type !== "checkbox") return;
+    box.checked = !!on;
+    togglePlat(box.id.slice(3));
+  });
+  updatePlatformCount();
+}
+
+function updatePlatformCount() {
+  const boxes = [...document.querySelectorAll('[id^="on-"]')].filter(b => b.type === "checkbox");
+  const picked = boxes.filter(b => b.checked).length;
+  const el = document.getElementById("plat-count");
+  if (el) {
+    el.textContent = picked
+      ? `已选 ${picked}/${boxes.length} 个平台（都是默认账号；改账号或单平台文案，点一下对应平台卡片展开）`
+      : "还没选平台";
+  }
 }
 
 async function submitTask(btn) {
@@ -650,7 +711,9 @@ async function submitTask(btn) {
     const wrap = document.getElementById("accts-" + p);
     const aliases = wrap ? [...wrap.querySelectorAll("input:checked")].map(el => el.value) : [];
     if (!aliases.length) return toast(`「${PLATFORM_LABEL[p]}」没有选择发布账号`, true);
-    const sched = document.getElementById("schedule-" + p).value;
+    const sched = SCHEDULE_OK.includes(p)
+      ? (document.getElementById("schedule-" + p)?.value || "")
+      : "";
     const base = {
       platform: p,
       title: document.getElementById("title-" + p).value.trim() || title,
@@ -670,6 +733,22 @@ async function submitTask(btn) {
     for (const al of aliases) targets.push({ ...base, account: al });
   }
   if (!targets.length) return toast("请至少勾选一个平台", true);
+
+  // 标题字数不值得让浏览器白跑一趟：头条 1 个字必被拒，提交前就说清楚
+  for (const t of targets) {
+    const info = pInfo(t.platform);
+    const lo = info.title_min || 1;
+    if (t.title.length < lo) {
+      return toast(`「${PLATFORM_LABEL[t.platform]}」标题至少 ${lo} 字，当前「${t.title}」` +
+        `（${t.title.length} 字），请在该平台卡片里改标题`, true);
+    }
+    // 上限也要查：标题留空会直接用任务名称，长任务名会被平台截断或直接报错
+    const hi = info.title_limit || 0;
+    if (hi && t.title.length > hi) {
+      return toast(`「${PLATFORM_LABEL[t.platform]}」标题最多 ${hi} 字，当前 ${t.title.length} 字` +
+        `（标题留空时会直接用任务名称），请在该平台卡片里单独填一个更短的标题`, true);
+    }
+  }
 
   const fd = new FormData();
   fd.append("video", file);
@@ -737,9 +816,26 @@ async function openTask(id) {
         ${g.attempt > 1 ? `<span class="tag">第 ${g.attempt} 次尝试</span>` : ""}</div>
       <div style="font-size:13px;margin-bottom:6px">${esc(g.title)}</div>
       <div class="hint">${esc(g.schedule) || "立即发布"}　开始 ${esc(g.started_at) || "-"}　结束 ${esc(g.finished_at) || "-"}</div>
-      ${g.error ? `<pre>${esc(g.error)}</pre>` : ""}
-      ${g.failure_hint ? `<div class="statehint on err">失败原因与登录态有关：${esc(g.failure_hint)}
-        <span class="lnk" onclick="goAccounts()">去账号页处理</span></div>` : ""}
+      ${g.status === "pending" && g.cooldown_until
+        ? `<div class="statehint on warn">账号冷却中：这个号刚发过或刚失败过，约 <b>${esc(g.cooldown_until)}</b> 之后才轮到它，避免连续操作被平台风控。</div>` : ""}
+      ${g.failure_hint ? `<div class="statehint on err ${g.error_kind === "cancelled" ? "plain" : ""}"><b>${esc(g.failure_label || "失败原因")}</b>：${esc(g.failure_hint)}
+        ${g.error_kind === "login" ? `<span class="lnk" onclick="goAccounts()">去账号页重新扫码</span>` : ""}</div>` : ""}
+      ${g.error ? `<details data-k="err:${g.id}"><summary>原始报错</summary><pre>${esc(g.error)}</pre></details>` : ""}
+      ${g.status === "failed" && META.permissions.operate && g.can_edit_retry
+        ? `<div class="row" style="margin:2px 0 4px">
+             <button onclick="toggleFix(${g.id})" id="fixbtn-${g.id}">改文案重发</button>
+             <span class="hint" style="margin:0">只重发这一个平台，视频不用重新上传</span></div>
+           <div id="fix-${g.id}" style="display:none;border:1px solid var(--border);border-radius:12px;padding:12px;margin-bottom:8px">
+             <div class="field"><label>标题（${g.title_min || 1}${g.title_limit ? "–" + g.title_limit : ""} 字）</label>
+               <input id="fixtitle-${g.id}" maxlength="${g.title_limit || 80}" value="${esc(g.title)}"></div>
+             <div class="field"><label>描述 / 正文</label>
+               <textarea id="fixdesc-${g.id}">${esc(g.description)}</textarea></div>
+             <div class="field"><label>话题标签（逗号分隔）</label>
+               <input id="fixtags-${g.id}" value="${esc(g.tags)}"></div>
+             <div class="row">
+               <button class="primary" onclick="retryTargetFix(${t.id},${g.id})">保存并重发</button>
+               <button onclick="toggleFix(${g.id})">取消</button></div>
+           </div>` : ""}
       ${(g.output || g.status === "running")
         ? `<details data-k="out:${gk}" ${g.status === "running" ? "open" : ""}><summary>执行输出${g.status === "running" ? "（实时刷新中）" : ""}</summary><pre>${esc(g.output) || "等待输出…"}</pre></details>`
         : ""}
@@ -799,6 +895,31 @@ async function retryTask(id) {
   catch (e) { toast(e.message, true); }
 }
 
+/* 单条「改文案重发」：标题打错一个字不必整单重提、重传视频 */
+function toggleFix(targetId) {
+  const box = document.getElementById("fix-" + targetId);
+  const btn = document.getElementById("fixbtn-" + targetId);
+  if (!box) return;
+  const show = box.style.display === "none";
+  box.style.display = show ? "block" : "none";
+  if (btn) btn.textContent = show ? "收起编辑" : "改文案重发";
+  if (show) document.getElementById("fixtitle-" + targetId)?.focus();
+}
+
+async function retryTargetFix(taskId, targetId) {
+  const body = {
+    title: document.getElementById("fixtitle-" + targetId).value,
+    description: document.getElementById("fixdesc-" + targetId).value,
+    tags: document.getElementById("fixtags-" + targetId).value,
+  };
+  try {
+    await api(`/api/tasks/${taskId}/targets/${targetId}/retry`,
+      {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify(body)});
+    toast("已保存并重新排队");
+    openTask(taskId);
+  } catch (e) { toast(e.message, true); }
+}
+
 async function cancelTask(id) {
   if (!confirm(`确定取消任务 #${id} 的发布？\n排队的将不再发出，正在执行的会立即中断。`)) return;
   try {
@@ -846,7 +967,7 @@ async function saveSettings() {
 /* ---------- 视图：账号 ---------- */
 function scrollAcct(p) {
   const el = document.getElementById("acct-plat-" + p);
-  if (el) el.scrollIntoView({behavior: "smooth", block: "start"});
+  if (el) el.scrollIntoView({behavior: "smooth", block: "center"});
 }
 
 /* 单个账号行：状态 + 依据 + 该平台专属的下一步动作 */
@@ -864,10 +985,12 @@ function acctRow(a, canLogin) {
   const meta = [];
   if (lg.cookie_updated_at) meta.push(`登录文件 ${esc(lg.cookie_updated_at)} 更新`);
   if (!lg.cookie_exists) meta.push("本机没有该账号的登录文件");
+  // 一切正常就只说「已登录」，不再赘述 cookie 个数和新鲜度
+  const okHint = lg.state === "ok" ? "" : esc(lg.hint || "");
   return `<tr>
     <td>${esc(a.display_name || ("账号#" + a.id))}</td>
     <td>${loginTag(lg)}
-      <div class="hint" style="margin-top:5px">${esc(lg.hint || "")}</div>
+      ${okHint ? `<div class="hint" style="margin-top:5px">${okHint}</div>` : ""}
       ${meta.length ? `<div class="hint">${meta.join("　·　")}</div>` : ""}</td>
     <td><div class="row">${btns.join("")}</div></td>
   </tr>`;

@@ -17,6 +17,8 @@ from conf import BASE_DIR, DEBUG_MODE, LOCAL_CHROME_HEADLESS, LOCAL_CHROME_PATH
 from uploader.base_video import BaseVideoUploader
 from utils.base_social_media import set_init_script
 from utils.login_qrcode import build_login_qrcode_path
+from utils.browser_launch import launch_browser
+from utils.login_qrcode import qr_png_bytes
 from utils.login_qrcode import decode_qrcode_from_path
 from utils.login_qrcode import print_terminal_qrcode
 from utils.login_qrcode import remove_qrcode_file
@@ -141,10 +143,10 @@ async def cookie_auth(account_file):
         return True
 
     use_headless = os.environ.get("DOUYIN_COOKIE_AUTH_HEADLESS", "true").lower() in ("1", "true", "yes")
-    launch_kwargs = {"headless": use_headless, "channel": "chromium", "args": ["--no-sandbox", "--disable-blink-features=AutomationControlled", *_THROTTLE_ARGS]}
+    check_args = ["--no-sandbox", "--disable-blink-features=AutomationControlled", *_THROTTLE_ARGS]
     for _attempt in range(3):
         async with async_playwright() as playwright:
-            browser = await playwright.chromium.launch(**launch_kwargs)
+            browser = await launch_browser(playwright, headless=use_headless, args=check_args, merge_base=False)
             try:
                 context = await browser.new_context(storage_state=account_file)
                 context = await set_init_script(context)
@@ -271,7 +273,7 @@ async def _save_douyin_qrcode(page: Page, account_file: str, previous_qrcode_pat
                 box = page.locator(sel).first
                 if not await box.count() or not await box.is_visible():
                     continue
-                png = await box.screenshot()
+                png = await qr_png_bytes(page, box)
                 qrcode_path = build_login_qrcode_path(account_file)
                 qrcode_path.parent.mkdir(parents=True, exist_ok=True)
                 qrcode_path.write_bytes(png)
@@ -415,7 +417,7 @@ async def douyin_cookie_gen(
             context = browser.contexts[0] if browser.contexts else await browser.new_context()
             should_close_context = False
         else:
-            browser = await playwright.chromium.launch(headless=headless, channel="chromium", args=_THROTTLE_ARGS)
+            browser = await launch_browser(playwright, headless=headless, args=_THROTTLE_ARGS, merge_base=False)
             context = await browser.new_context()
             should_close_context = True
         context = await set_init_script(context)
@@ -1118,7 +1120,7 @@ class DouYinVideo(DouYinBaseUploader):
         await self.validate_upload_args()
         douyin_logger.info(_msg("🥳", "上传前检查通过"))
 
-        browser = await playwright.chromium.launch(headless=self.headless, channel="chromium", args=["--no-sandbox", "--disable-blink-features=AutomationControlled", *_THROTTLE_ARGS])
+        browser = await launch_browser(playwright, headless=self.headless, args=["--no-sandbox", "--disable-blink-features=AutomationControlled", *_THROTTLE_ARGS], merge_base=False)
         context = await browser.new_context(
             storage_state=f"{self.account_file}",
             permissions=["geolocation"],
@@ -1419,7 +1421,7 @@ class DouYinNote(DouYinBaseUploader):
         await self.validate_upload_args()
         douyin_logger.info(_msg("🥳", "图文上传前检查通过"))
 
-        browser = await playwright.chromium.launch(headless=self.headless, channel="chromium", args=["--no-sandbox", "--disable-blink-features=AutomationControlled", *_THROTTLE_ARGS])
+        browser = await launch_browser(playwright, headless=self.headless, args=["--no-sandbox", "--disable-blink-features=AutomationControlled", *_THROTTLE_ARGS], merge_base=False)
         context = await browser.new_context(
             storage_state=f"{self.account_file}",
             permissions=["geolocation"],

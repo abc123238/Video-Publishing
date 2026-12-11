@@ -185,3 +185,130 @@ def ensure_h264(src: str | Path, on_log=None) -> str:
     if on_log:
         on_log(f"转码完成：{dst.name}")
     return str(dst)
+
+
+# ---------- 封面：没上传就用视频首帧自动截一张 ----------
+# 微博后台把封面设成必填，头条/快手/小红书虽为可选，但不给就只能吃平台默认
+# 的第一帧。与其让用户每发一次都准备一张图，不如直接截首帧、按平台要求裁比例。
+# 抖音/视频号不在其中：它们用 --thumbnail-portrait（3:4 竖版），不传时平台本来就用
+# 首帧，硬塞一张裁成 3:4 的图反而可能变形。
+COVER_RATIO = {
+    "weibo": (16, 9),
+    "toutiao": (16, 9),
+    "kuaishou": (3, 4),
+    "xiaohongshu": (3, 4),
+}
+# 头条对**竖版视频**的封面要求：后台会把封面按 0.618（宽/高）裁剪，
+# 横版封面裁完只剩 445×720 之类，分辨率不足就弹「上传更清晰的封面」
+# 拦截发布（点「取消」=放弃发布，代码不处理只会空等到超时）。所以竖版
+# 视频要直接给一张 0.618 比例的竖版高清封面，长边放大到 1280（≈792×1280），
+# 高于头条要求的 618×1000，避免被裁、避免弹窗。
+TOUTIAO_PORTRAIT_COVER = (618, 1000)
+_COVER_LONG_SIDE = 1280
+_COVER_AT_SECONDS = 0.5     # 跳过开头的黑场/淡入
+
+
+def _cover_ratio_for(src: str | Path, platform: str) -> tuple[int, int]:
+    """封面比例：头条按视频画幅自适应（竖版视频给竖版封面），其余平台固定。"""
+    w, h = COVER_RATIO.get(platform, (16, 9))
+    if platform == "toutiao":
+        try:
+            info = _probe(Path(src))
+            if info["height"] > info["width"] > 0:
+                w, h = TOUTIAO_PORTRAIT_COVER
+        except Exception:
+            pass  # 探测失败就退回默认 16:9，不至于中断
+    return w, h
+
+
+def cover_path_for(src: str | Path, platform: str) -> Path:
+    """自动封面的固定输出路径（与源文件同目录，幂等，便于复用）。"""
+    src = Path(src)
+    w, h = _cover_ratio_for(src, platform)
+    return src.with_name(f"{src.stem}_cover_{w}x{h}.jpg")
+
+
+def ensure_cover_for_video(src: str | Path, platform: str, cover_path: str | None) -> str | None:
+    """重试旧任务时校准封面：头条竖版视频必须带「达标」的竖版高清封面。
+
+    旧任务 database 里缓存的 cover_path 可能是修复前生成的横版 16:9 封面，
+    或一张竖版但分辨率过低（实测 445×720）的图。两种都会触发头条的
+    「上传更清晰的封面」拦截——后台红字明确要求 ≥618×1000。只判断"是不是
+    竖版"不够，必须同时校验分辨率，否则低清竖版会被一直复用、反复失败。
+    """
+    if platform != "toutiao" or not cover_path or not Path(cover_path).exists():
+        return cover_path
+    need_w, need_h = TOUTIAO_PORTRAIT_COVER
+    try:
+        info = _probe(Path(src))
+        if not (info["height"] > info["width"] > 0):
+            return cover_path  # 横版视频维持原封面
+        from PIL import Image
+        with Image.open(cover_path) as im:
+            cw, ch = im.size
+        # 必须既是竖版、又要达到头条要求的最小分辨率，才算可复用
+        if ch > cw and cw >= need_w and ch >= need_h:
+            return cover_path
+    except Exception:
+        return cover_path  # 探测不了就别擅自换掉用户封面
+
+    # 缓存路径若已存在同名但低清的旧封面，先清掉再截，避免 extract_cover 命中旧缓存
+    target = cover_path_for(src, platform)
+    try:
+        from PIL import Image
+        if target.exists():
+            with Image.open(target) as im:
+                tw, th = im.size
+            if not (th > tw and tw >= need_w and th >= need_h):
+                target.unlink(missing_ok=True)
+    except Exception:
+        pass
+    return extract_cover(src, platform)
+
+
+def extract_cover(src: str | Path, platform: str, on_log=None) -> str:
+    """截视频首帧当封面，按平台比例居中裁切。返回图片路径。"""
+    src = Path(src)
+    if not src.exists():
+        raise TranscodeError(f"视频文件不存在：{src}")
+    dst = cover_path_for(src, platform)
+    if dst.exists() and dst.stat().st_size > 0:
+        return str(dst)
+
+    w, h = _cover_ratio_for(src, platform)
+    if w >= h:
+        out_w, out_h = _COVER_LONG_SIDE, round(_COVER_LONG_SIDE * h / w / 2) * 2
+    else:
+        out_w, out_h = round(_COVER_LONG_SIDE * w / h / 2) * 2, _COVER_LONG_SIDE
+    vf = (f"scale={out_w}:{out_h}:force_original_aspect_ratio=increase,"
+          f"crop={out_w}:{out_h},setsar=1")
+
+    argv = [
+        ffmpeg_exe(), "-y", "-hide_banner", "-loglevel", "error",
+        "-ss", str(_COVER_AT_SECONDS), "-i", str(src),
+        "-frames:v", "1", "-vf", vf, "-q:v", "3", str(dst),
+    ]
+    try:
+        proc = subprocess.run(argv, capture_output=True, text=True,
+                              encoding="utf-8", errors="replace")
+    except Exception as exc:                # noqa: BLE001
+        raise TranscodeError(f"截取封面失败：{exc}")
+
+    if proc.returncode != 0 or not dst.exists() or dst.stat().st_size == 0:
+        tail = (proc.stderr or "").strip()[-300:]
+        dst.unlink(missing_ok=True)
+        # 有些视频 0.5s 处没有可解码帧，退回从 0 秒取
+        argv[argv.index("-ss") + 1] = "0"
+        try:
+            proc = subprocess.run(argv, capture_output=True, text=True,
+                                  encoding="utf-8", errors="replace")
+        except Exception as exc:            # noqa: BLE001
+            raise TranscodeError(f"截取封面失败：{exc}")
+        if proc.returncode != 0 or not dst.exists() or dst.stat().st_size == 0:
+            dst.unlink(missing_ok=True)
+            raise TranscodeError(f"截取封面失败：{tail or ('退出码 ' + str(proc.returncode))}")
+
+    if on_log:
+        on_log(f"未上传封面，已用视频首帧自动生成封面（{out_w}×{out_h}）：{dst.name}")
+    return str(dst)
+
